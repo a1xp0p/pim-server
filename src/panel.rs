@@ -31,6 +31,8 @@ impl Server {
                 .unwrap_or_default(),
         };
         let kind = match &req {
+            Request::Task { edit: Some(_), .. } => "Изменение задачи",
+            Request::Task { .. } | Request::Upload { .. } | Request::Download { .. } => "",
             Request::Login { .. } => "Вход",
             Request::Logout => "Выход",
             Request::Group { .. } => "Создание группы",
@@ -99,7 +101,7 @@ impl Server {
             .filter(|(_, end)| *end > t)
             .map(|(user, _)| user)
             .collect();
-        json!({"version":env!("CARGO_PKG_VERSION"),"address":address,"uptime":t.saturating_sub(since),
+        json!({"version":env!("CARGO_PKG_VERSION"),"buildDate":env!("PIM_DATE"),"address":address,"uptime":t.saturating_sub(since),
             "users":self.data.users.keys().collect::<Vec<_>>(),"online":online,"messages":self.data.messages.len(),
             "groups":self.data.groups.len(),"events":self.monitor.events})
     }
@@ -154,7 +156,7 @@ async fn admin(
             if changed {s.monitor.event("Сохранены настройки запуска","")}
             s.overview(&startup.address(),p.since)
         }else{
-            json!({"version":env!("CARGO_PKG_VERSION"),"users":[],"online":[],"groups":"—","messages":"—","events":[]})
+            json!({"version":env!("CARGO_PKG_VERSION"),"buildDate":env!("PIM_DATE"),"users":[],"online":[],"groups":"—","messages":"—","events":[]})
         };
         reply["startup"]=startup.status();
         Ok(Json(reply))

@@ -19,9 +19,12 @@ use std::{
 use uuid::Uuid;
 mod config;
 mod panel;
+mod tasks;
 
 #[derive(Serialize, Deserialize)]
 struct Account {
+    #[serde(default)]
+    id: Uuid,
     salt: Uuid,
     hash: [u8; 32],
     read: Map<String, usize>,
@@ -54,6 +57,7 @@ struct Data {
     messages: Vec<Message>,
 }
 struct Server {
+    tasks: Map<Uuid, tasks::Record>,
     file: PathBuf,
     data: Data,
     sessions: Map<Uuid, (String, u64)>,
@@ -84,6 +88,18 @@ enum Request {
         password: String,
     },
     Logout,
+    Task {
+        id: Uuid,
+        edit: Option<Box<tasks::Edit>>,
+    },
+    Upload {
+        id: Uuid,
+        bytes: String,
+    },
+    Download {
+        id: Uuid,
+        file: tasks::Blob,
+    },
     Sync {
         after: usize,
     },
@@ -113,18 +129,31 @@ impl Server {
             .open(dir.join("server.lock"))?;
         lock.try_lock()?;
         let file = dir.join("store.json");
-        let data = match fs::read(&file) {
+        let mut data: Data = match fs::read(&file) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Data::default(),
             Err(e) => return Err(e),
         };
-        Ok(Self {
+        // Логин можно изменить, идентификатор аккаунта остаётся постоянным.
+        let mut migrated = false;
+        for account in data.users.values_mut() {
+            if account.id.is_nil() {
+                account.id = Uuid::new_v4();
+                migrated = true;
+            }
+        }
+        let server = Self {
+            tasks: tasks::load(&dir)?,
             file,
             data,
             sessions: Map::new(),
             monitor: panel::Monitor::default(),
             _lock: lock,
-        })
+        };
+        if migrated {
+            server.save()?;
+        }
+        Ok(server)
     }
     // Подтверждаем запись только после замены целого файла. Повреждённую базу не обнуляем.
     fn save(&self) -> io::Result<()> {
@@ -156,13 +185,27 @@ impl Server {
             password.as_bytes(),
             &mut hash,
         );
+        let id = self
+            .data
+            .users
+            .get(&user)
+            .map(|a| a.id)
+            .unwrap_or_else(Uuid::new_v4);
         let read = self
             .data
             .users
             .remove(&user)
             .map(|a| a.read)
             .unwrap_or_default();
-        self.data.users.insert(user, Account { salt, hash, read });
+        self.data.users.insert(
+            user,
+            Account {
+                id,
+                salt,
+                hash,
+                read,
+            },
+        );
         self.save()
     }
     // Для личной переписки ключ диалога у получателя — логин отправителя.
@@ -203,7 +246,11 @@ impl Server {
         let key = token.ok_or(AUTH)?;
         let (user, _) = self.sessions.get(&key).ok_or(AUTH)?.clone();
         let d = &self.data;
+        let actor = d.users[&user].id;
         match req {
+            Request::Task { id, edit } => return self.task(&user, actor, id, edit),
+            Request::Upload { id, bytes } => return self.upload(actor, id, bytes),
+            Request::Download { id, file } => return self.download(actor, id, file),
             Request::Login { .. } => unreachable!(),
             Request::Logout => {
                 self.sessions.remove(&key);
@@ -227,8 +274,15 @@ impl Server {
                     .iter()
                     .filter(|(_, g)| g.members.contains(&user))
                     .collect();
+                let accounts: Map<_, _> = d.users.iter().map(|(name, a)| (name, a.id)).collect();
+                let tasks: Map<_, _> = self
+                    .tasks
+                    .iter()
+                    .filter(|(_, r)| r.member(actor))
+                    .map(|(id, r)| (id, r.revision()))
+                    .collect();
                 return Ok(
-                    json!({"users":d.users.keys().collect::<Vec<_>>(),"groups":groups,"messages":rows,"cursor":cursor,"more":cursor<d.messages.len(),"read":d.users[&user].read}),
+                    json!({"accounts":accounts,"tasks":tasks,"users":d.users.keys().collect::<Vec<_>>(),"groups":groups,"messages":rows,"cursor":cursor,"more":cursor<d.messages.len(),"read":d.users[&user].read}),
                 );
             }
             Request::Group {
@@ -347,6 +401,11 @@ async fn serve(listener: tokio::net::TcpListener, server: Shared) -> io::Result<
         Router::new()
             .route("/v1", post(api))
             .layer(DefaultBodyLimit::max(256 * 1024))
+            .merge(
+                Router::new()
+                    .route("/v1/files", post(api))
+                    .layer(DefaultBodyLimit::max(90 * 1024 * 1024)),
+            )
             .with_state(server),
     )
     .await
@@ -421,6 +480,58 @@ mod tests {
         )
         .unwrap();
         Some(serde_json::from_value(r["token"].clone()).unwrap())
+    }
+    #[test]
+    fn shared_task_revisions_membership_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Server::open(dir.path().into()).unwrap();
+        for u in ["one", "two", "third"] {
+            s.account(u.into(), "test".into()).unwrap()
+        }
+        let a = login(&mut s, "one");
+        let b = login(&mut s, "two");
+        let other = login(&mut s, "third");
+        let id = Uuid::new_v4();
+        let file = call(&mut s, a, json!({"op":"upload","id":id,"bytes":"YWJj"})).unwrap();
+        let mut req = json!({"op":"task","id":id,"edit":{"base":0,"op":Uuid::new_v4(),"comment":"","body":{
+            "requester":s.data.users["one"].id,"assignee":s.data.users["two"].id,"name":"Пример",
+            "state":3,"phase":"assigned","description":"","rich":"","result":"","due":"","priority":1,"wait":"",
+            "files":[{"file":file,"name":"demo.txt","size":3,"image":false}]
+        }}});
+        for _ in 0..2 {
+            assert_eq!(call(&mut s, a, req.clone()).unwrap()["revision"], 1);
+        }
+        let fetch = json!({"op":"task","id":id});
+        assert_eq!(
+            call(&mut s, other, fetch.clone()).unwrap(),
+            json!({"removed":true})
+        );
+        let download = json!({"op":"download","id":id,"file":file});
+        assert!(call(&mut s, other, download.clone()).is_err());
+        assert_eq!(call(&mut s, b, download).unwrap()["bytes"], "YWJj");
+        req["edit"]["op"] = json!(Uuid::new_v4());
+        req["edit"]["body"]["name"] = json!("Исполнитель изменил название");
+        assert_eq!(
+            call(&mut s, b, req.clone()).unwrap()["conflict"]["revision"],
+            1
+        );
+        req["edit"]["base"] = json!(1);
+        assert_eq!(call(&mut s, b, req.clone()).unwrap()["revision"], 2);
+        req["edit"]["op"] = json!(Uuid::new_v4());
+        req["edit"]["base"] = json!(2);
+        req["edit"]["body"]["assignee"] = json!(s.data.users["third"].id);
+        assert_eq!(call(&mut s, b, req).unwrap()["removed"], true);
+        assert_eq!(call(&mut s, b, fetch.clone()).unwrap()["removed"], true);
+        drop(s);
+        let mut s = Server::open(dir.path().into()).unwrap();
+        let c = login(&mut s, "third");
+        let restored = call(&mut s, c, fetch).unwrap();
+        assert_eq!(restored["revision"], 3);
+        assert_eq!(restored["history"][1]["user"], "two");
+        assert_eq!(
+            restored["history"][1]["changes"]["name"],
+            "Исполнитель изменил название"
+        );
     }
     #[test]
     fn offline_private_group_and_restart() {

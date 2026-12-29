@@ -108,7 +108,7 @@ function draw(s){
  const pending=el('pending');
  pending.hidden=!saved||(!problem&&saved.ip===current.ip&&saved.port===current.port&&saved.directory===current.directory);
  if(!pending.hidden)pending.textContent='После перезапуска без аргументов · '+saved.ip+' · порт '+saved.port+' · '+saved.directory;
- el('version').textContent='PIM Server '+s.version;
+ document.title=el('version').textContent='PIM Server '+s.version+' · '+s.buildDate;
  el('address').textContent=problem||s.address+'   ·   Время работы '+Math.floor(s.uptime/3600)+' ч '+Math.floor(s.uptime/60)%60+' мин '+s.uptime%60+' с';
  el('total').textContent=problem?'—':s.users.length;el('online').textContent=problem?'—':s.online.length;
  el('messages').textContent=s.messages;el('groups').textContent=s.groups;
