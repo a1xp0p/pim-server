@@ -41,7 +41,7 @@ impl Server {
             Request::Logout => "Выход",
             Request::Group { .. } => "Создание группы",
             Request::Send { .. } => "Отправка сообщения",
-            Request::Read { .. } | Request::Sync { .. } => "",
+            Request::Read { .. } | Request::Sync { .. } | Request::ChatFile { .. } => "",
         };
         let result = self.handle(token, req);
         self.monitor

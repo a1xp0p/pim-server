@@ -17,6 +17,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
+mod chat_files;
 mod config;
 mod panel;
 #[cfg(windows)]
@@ -48,6 +49,8 @@ struct Message {
     to: String,
     text: String,
     task: Option<Topic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file: Option<chat_files::FileInfo>,
 }
 #[derive(Serialize, Deserialize)]
 struct Group {
@@ -112,11 +115,16 @@ enum Request {
         name: String,
         members: Vec<String>,
     },
+    ChatFile {
+        seq: usize,
+    },
+    #[serde(alias = "sendfile")]
     Send {
         id: Uuid,
         to: String,
         text: String,
         task: Option<Topic>,
+        file: Option<chat_files::Incoming>,
     },
     Read {
         to: String,
@@ -333,10 +341,22 @@ impl Server {
                     return Err(DISK);
                 }
             }
-            Request::Send { id, to, text, task } => {
+            Request::ChatFile { seq } => {
+                let m = d.messages.get(seq.checked_sub(1).ok_or(BAD)?).ok_or(BAD)?;
+                // Номер сообщения не даёт прав на скачивание из чужого диалога.
+                self.channel(m, &user).ok_or(BAD)?;
+                return m.file.as_ref().ok_or(BAD)?.download(self);
+            }
+            Request::Send {
+                id,
+                to,
+                text,
+                task,
+                file,
+            } => {
                 if to == user
                     || !(d.users.contains_key(&to) || self.group_member(&to, &user))
-                    || text.trim().is_empty()
+                    || (text.trim().is_empty() && file.is_none())
                     || text.len() > 32768
                     || task
                         .as_ref()
@@ -344,15 +364,22 @@ impl Server {
                 {
                     return Err(BAD);
                 }
-                // Повтор после потери HTTP-ответа не создаёт второе сообщение.
+                let file = file.map(chat_files::Incoming::decode).transpose()?;
+                // Повтор после потери HTTP-ответа не создаёт второе сообщение или файл.
                 if let Some(m) = d.messages.iter().find(|m| m.from == user && m.id == id) {
-                    return if m.to == to && m.text == text && m.task == task {
+                    let same = match (&m.file, &file) {
+                        (None, None) => true,
+                        (Some(old), Some(new)) => old.matches(self, new)?,
+                        _ => false,
+                    };
+                    return if same && m.to == to && m.text == text && m.task == task {
                         Ok(json!({}))
                     } else {
                         Err(BAD)
                     };
                 }
                 let seq = d.messages.len() + 1;
+                let file = file.map(|f| f.save(self)).transpose()?;
                 self.data.messages.push(Message {
                     id,
                     seq,
@@ -361,9 +388,12 @@ impl Server {
                     to,
                     text,
                     task,
+                    file,
                 });
                 if self.save().is_err() {
-                    self.data.messages.pop();
+                    if let Some(f) = self.data.messages.pop().and_then(|m| m.file) {
+                        f.rollback(self);
+                    }
                     return Err(DISK);
                 }
             }
@@ -505,6 +535,59 @@ mod tests {
         .unwrap();
         Some(serde_json::from_value(r["token"].clone()).unwrap())
     }
+    #[test]
+    fn chat_two_devices_and_private_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Server::open(dir.path().into()).unwrap();
+        for u in ["one", "two", "third"] {
+            s.account(u.into(), "test".into()).unwrap();
+        }
+        let pc = login(&mut s, "one");
+        let phone = login(&mut s, "one");
+        let other = login(&mut s, "third");
+        let recipient = login(&mut s, "two");
+        let sync = json!({"op":"sync","after":0});
+        let mut send = json!({"op":"sendfile","id":Uuid::new_v4(),"to":"two","text":"",
+            "file":{"name":"Фото.png","bytes":"AAEC/w=="}});
+        call(&mut s, pc, send.clone()).unwrap();
+        call(&mut s, phone, send.clone()).unwrap();
+        send["file"]["bytes"] = json!("AAAA");
+        assert_eq!(call(&mut s, phone, send.clone()), Err(BAD));
+        let get = json!({"op":"chatfile","seq":1});
+        for token in [phone, pc, recipient] {
+            let rows = call(&mut s, token, sync.clone()).unwrap();
+            assert_eq!(rows["cursor"], 1);
+            assert_eq!(rows["messages"][0]["file"]["size"], 4);
+            assert_eq!(
+                call(&mut s, token, get.clone()).unwrap()["bytes"],
+                "AAEC/w=="
+            );
+        }
+        assert_eq!(call(&mut s, other, get.clone()), Err(BAD));
+        call(&mut s, phone, json!({"op":"logout"})).unwrap();
+        assert_eq!(call(&mut s, phone, sync.clone()), Err(AUTH));
+        let group = Uuid::new_v4();
+        call(
+            &mut s,
+            pc,
+            json!({"op":"group","id":group,"name":"Общий","members":["two"]}),
+        )
+        .unwrap();
+        send["to"] = json!(format!("@{group}"));
+        send["id"] = json!(Uuid::new_v4());
+        call(&mut s, pc, send.clone()).unwrap();
+        let group_file = json!({"op":"chatfile","seq":2});
+        assert_eq!(call(&mut s, other, group_file.clone()), Err(BAD));
+        assert!(call(&mut s, recipient, group_file).is_ok());
+        send["id"] = json!(Uuid::new_v4());
+        send["file"]["name"] = json!("../other");
+        assert_eq!(call(&mut s, pc, send), Err(BAD));
+        drop(s);
+        let mut s = Server::open(dir.path().into()).unwrap();
+        let b = login(&mut s, "two");
+        assert_eq!(call(&mut s, b, get).unwrap()["bytes"], "AAEC/w==");
+    }
+
     #[test]
     fn shared_task_revisions_membership_and_restart() {
         let dir = tempfile::tempdir().unwrap();
