@@ -1,0 +1,7 @@
+/target/
+/pim-server-data/
+*.json
+*.log
+*.exe
+*.key
+.env*

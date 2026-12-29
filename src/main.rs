@@ -1,0 +1,497 @@
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, State},
+    http::StatusCode,
+    routing::post,
+};
+use ring::pbkdf2;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap as Map,
+    fs::{self, File},
+    io,
+    num::NonZeroU32,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+mod config;
+mod panel;
+
+#[derive(Serialize, Deserialize)]
+struct Account {
+    salt: Uuid,
+    hash: [u8; 32],
+    read: Map<String, usize>,
+}
+const ROUNDS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Topic {
+    id: Uuid,
+    title: String,
+}
+#[derive(Serialize, Deserialize)]
+struct Message {
+    id: Uuid,
+    seq: usize,
+    at: u64,
+    from: String,
+    to: String,
+    text: String,
+    task: Option<Topic>,
+}
+#[derive(Serialize, Deserialize)]
+struct Group {
+    name: String,
+    members: Vec<String>,
+}
+#[derive(Default, Serialize, Deserialize)]
+struct Data {
+    users: Map<String, Account>,
+    groups: Map<Uuid, Group>,
+    messages: Vec<Message>,
+}
+struct Server {
+    file: PathBuf,
+    data: Data,
+    sessions: Map<Uuid, (String, u64)>,
+    monitor: panel::Monitor,
+    _lock: File,
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+type Error = (StatusCode, &'static str);
+const BAD: Error = (StatusCode::BAD_REQUEST, "Проверьте адресата и содержимое");
+const AUTH: Error = (
+    StatusCode::UNAUTHORIZED,
+    "Проверьте логин и пароль или войдите заново",
+);
+const DISK: Error = (
+    StatusCode::INTERNAL_SERVER_ERROR,
+    "Ошибка хранения на сервере",
+);
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+enum Request {
+    Login {
+        user: String,
+        password: String,
+    },
+    Logout,
+    Sync {
+        after: usize,
+    },
+    Group {
+        id: Uuid,
+        name: String,
+        members: Vec<String>,
+    },
+    Send {
+        id: Uuid,
+        to: String,
+        text: String,
+        task: Option<Topic>,
+    },
+    Read {
+        to: String,
+        seq: usize,
+    },
+}
+impl Server {
+    fn open(dir: PathBuf) -> io::Result<Self> {
+        fs::create_dir_all(&dir)?;
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("server.lock"))?;
+        lock.try_lock()?;
+        let file = dir.join("store.json");
+        let data = match fs::read(&file) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Data::default(),
+            Err(e) => return Err(e),
+        };
+        Ok(Self {
+            file,
+            data,
+            sessions: Map::new(),
+            monitor: panel::Monitor::default(),
+            _lock: lock,
+        })
+    }
+    // Подтверждаем запись только после замены целого файла. Повреждённую базу не обнуляем.
+    fn save(&self) -> io::Result<()> {
+        let mut temp = tempfile::NamedTempFile::new_in(self.file.parent().unwrap())?;
+        serde_json::to_writer(&mut temp, &self.data)?;
+        temp.as_file().sync_all()?;
+        temp.persist(&self.file)?;
+        Ok(())
+    }
+    fn account(&mut self, user: String, password: String) -> io::Result<()> {
+        if user.is_empty()
+            || user.len() > 64
+            || !user
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_.-".contains(c))
+            || password.trim().is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Логин до 64 байт из букв, цифр и _.-, пароль непустой",
+            ));
+        }
+        let salt = Uuid::new_v4();
+        let mut hash = [0; 32];
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            ROUNDS,
+            salt.as_bytes(),
+            password.as_bytes(),
+            &mut hash,
+        );
+        let read = self
+            .data
+            .users
+            .remove(&user)
+            .map(|a| a.read)
+            .unwrap_or_default();
+        self.data.users.insert(user, Account { salt, hash, read });
+        self.save()
+    }
+    // Для личной переписки ключ диалога у получателя — логин отправителя.
+    fn channel<'a>(&self, m: &'a Message, user: &str) -> Option<&'a str> {
+        if m.from == user {
+            Some(&m.to)
+        } else if m.to == user {
+            Some(&m.from)
+        } else if self.group_member(&m.to, user) {
+            Some(&m.to)
+        } else {
+            None
+        }
+    }
+    fn group_member(&self, to: &str, user: &str) -> bool {
+        to.strip_prefix('@')
+            .and_then(|s| s.parse::<Uuid>().ok())
+            .and_then(|id| self.data.groups.get(&id))
+            .is_some_and(|g| g.members.iter().any(|u| u == user))
+    }
+    fn handle(&mut self, token: Option<Uuid>, req: Request) -> Result<Value, Error> {
+        let t = now();
+        self.sessions.retain(|_, (_, until)| *until > t);
+        if let Request::Login { user, password } = req {
+            let a = self.data.users.get(&user).ok_or(AUTH)?;
+            pbkdf2::verify(
+                pbkdf2::PBKDF2_HMAC_SHA256,
+                ROUNDS,
+                a.salt.as_bytes(),
+                password.as_bytes(),
+                &a.hash,
+            )
+            .map_err(|_| AUTH)?;
+            let id = Uuid::new_v4();
+            self.sessions.insert(id, (user, t + 86400));
+            return Ok(json!({"token":id}));
+        }
+        let key = token.ok_or(AUTH)?;
+        let (user, _) = self.sessions.get(&key).ok_or(AUTH)?.clone();
+        let d = &self.data;
+        match req {
+            Request::Login { .. } => unreachable!(),
+            Request::Logout => {
+                self.sessions.remove(&key);
+            }
+            Request::Sync { after } => {
+                // Журнал — долговечная очередь. Курсор передаёт конкретный клиент, поэтому
+                // чтение на одном устройстве не лишает остальные устройства истории.
+                let mut cursor = after;
+                let mut rows = Vec::new();
+                for m in d.messages.get(after..).ok_or(BAD)? {
+                    cursor = m.seq;
+                    if self.channel(m, &user).is_some() {
+                        rows.push(m);
+                        if rows.len() == 100 {
+                            break;
+                        }
+                    }
+                }
+                let groups: Map<_, _> = d
+                    .groups
+                    .iter()
+                    .filter(|(_, g)| g.members.contains(&user))
+                    .collect();
+                return Ok(
+                    json!({"users":d.users.keys().collect::<Vec<_>>(),"groups":groups,"messages":rows,"cursor":cursor,"more":cursor<d.messages.len(),"read":d.users[&user].read}),
+                );
+            }
+            Request::Group {
+                id,
+                name,
+                mut members,
+            } => {
+                members.push(user);
+                members.sort();
+                members.dedup();
+                if members.len() < 2
+                    || members.iter().any(|u| !d.users.contains_key(u))
+                    || name.trim().is_empty()
+                    || name.len() > 320
+                {
+                    return Err(BAD);
+                }
+                if let Some(old) = d.groups.get(&id) {
+                    return if old.name == name && old.members == members {
+                        Ok(json!({}))
+                    } else {
+                        Err(BAD)
+                    };
+                }
+                self.data.groups.insert(id, Group { name, members });
+                if self.save().is_err() {
+                    self.data.groups.remove(&id);
+                    return Err(DISK);
+                }
+            }
+            Request::Send { id, to, text, task } => {
+                if to == user
+                    || !(d.users.contains_key(&to) || self.group_member(&to, &user))
+                    || text.trim().is_empty()
+                    || text.len() > 32768
+                    || task
+                        .as_ref()
+                        .is_some_and(|x| x.title.trim().is_empty() || x.title.len() > 2048)
+                {
+                    return Err(BAD);
+                }
+                // Повтор после потери HTTP-ответа не создаёт второе сообщение.
+                if let Some(m) = d.messages.iter().find(|m| m.from == user && m.id == id) {
+                    return if m.to == to && m.text == text && m.task == task {
+                        Ok(json!({}))
+                    } else {
+                        Err(BAD)
+                    };
+                }
+                let seq = d.messages.len() + 1;
+                self.data.messages.push(Message {
+                    id,
+                    seq,
+                    at: t,
+                    from: user,
+                    to,
+                    text,
+                    task,
+                });
+                if self.save().is_err() {
+                    self.data.messages.pop();
+                    return Err(DISK);
+                }
+            }
+            Request::Read { to, seq } => {
+                if self.channel(
+                    d.messages.get(seq.checked_sub(1).ok_or(BAD)?).ok_or(BAD)?,
+                    &user,
+                ) != Some(&to)
+                {
+                    return Err(BAD);
+                }
+                let old = d.users[&user].read.get(&to).copied().unwrap_or_default();
+                if seq > old {
+                    self.data
+                        .users
+                        .get_mut(&user)
+                        .unwrap()
+                        .read
+                        .insert(to.clone(), seq);
+                    if self.save().is_err() {
+                        self.data.users.get_mut(&user).unwrap().read.insert(to, old);
+                        return Err(DISK);
+                    }
+                }
+            }
+        }
+        Ok(json!({}))
+    }
+}
+type Shared = Arc<Mutex<Server>>;
+#[derive(Deserialize)]
+struct Envelope {
+    token: Option<Uuid>,
+    #[serde(flatten)]
+    request: Request,
+}
+async fn api(State(s): State<Shared>, Json(e): Json<Envelope>) -> Result<Json<Value>, Error> {
+    tokio::task::spawn_blocking(move || {
+        s.lock()
+            .map_err(|_| DISK)?
+            .tracked(e.token, e.request)
+            .map(Json)
+    })
+    .await
+    .map_err(|_| DISK)?
+}
+async fn serve(listener: tokio::net::TcpListener, server: Shared) -> io::Result<()> {
+    println!(
+        "PIM {} · http://{}",
+        env!("CARGO_PKG_VERSION"),
+        listener.local_addr()?
+    );
+    axum::serve(
+        listener,
+        Router::new()
+            .route("/v1", post(api))
+            .layer(DefaultBodyLimit::max(256 * 1024))
+            .with_state(server),
+    )
+    .await
+}
+
+#[tokio::main]
+async fn main() -> io::Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.is_empty() || args.first().is_some_and(|s| s == "gui") {
+        let manual = match args.as_slice() {
+            [] | [_] => None,
+            [_, addr, dir] => Some((
+                tokio::net::lookup_host(addr)
+                    .await?
+                    .next()
+                    .ok_or_else(|| io::Error::other("Не найден IP-адрес"))?,
+                PathBuf::from(dir),
+            )),
+            _ => return Err(io::Error::other("pim-server gui IP:PORT DIR")),
+        };
+        let mut startup = config::Startup::load(config::location()?, manual)?;
+        let service = startup.connect().await;
+        if let Some(problem) = &startup.problem {
+            eprintln!("{problem}")
+        }
+        // Панель работает на отдельном порту даже при неудачном старте чатов.
+        panel::start(service.as_ref().map(|(_, server)| server.clone()), startup).await?;
+        return match service {
+            Some((listener, server)) => serve(listener, server).await,
+            None => std::future::pending().await,
+        };
+    }
+    let [cmd, arg, dir] = args.as_slice() else {
+        return Err(io::Error::other(
+            "pim-server user LOGIN DIR | serve IP:PORT DIR | gui IP:PORT DIR",
+        ));
+    };
+    let mut s = Server::open(dir.into())?;
+    match cmd.as_str() {
+        "user" => {
+            if s.data.users.contains_key(arg) {
+                println!("Смена пароля существующего пользователя")
+            }
+            let password = rpassword::prompt_password("Пароль: ")?;
+            if password != rpassword::prompt_password("Повторите пароль: ")? {
+                return Err(io::Error::other("Пароли не совпадают"));
+            }
+            s.account(arg.clone(), password)
+        }
+        "serve" => {
+            serve(
+                tokio::net::TcpListener::bind(arg).await?,
+                Arc::new(Mutex::new(s)),
+            )
+            .await
+        }
+        _ => Err(io::Error::other("Ожидается user, serve или gui")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn call(server: &mut Server, token: Option<Uuid>, request: Value) -> Result<Value, Error> {
+        server.handle(token, serde_json::from_value(request).unwrap())
+    }
+    fn login(server: &mut Server, user: &str) -> Option<Uuid> {
+        let r = call(
+            server,
+            None,
+            json!({"op":"login","user":user,"password":"test"}),
+        )
+        .unwrap();
+        Some(serde_json::from_value(r["token"].clone()).unwrap())
+    }
+    #[test]
+    fn offline_private_group_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Server::open(dir.path().into()).unwrap();
+        assert!(Server::open(dir.path().into()).is_err());
+        for user in ["one", "two", "three", "outside"] {
+            s.account(user.into(), "test".into()).unwrap()
+        }
+        let sync = json!({"op":"sync","after":0});
+        assert_eq!(call(&mut s, None, sync.clone()), Err(AUTH));
+        assert_eq!(
+            call(
+                &mut s,
+                None,
+                json!({"op":"login","user":"one","password":"bad"})
+            ),
+            Err(AUTH)
+        );
+        let a = login(&mut s, "one");
+        let g = Uuid::new_v4();
+        let to = format!("@{g}");
+        call(
+            &mut s,
+            a,
+            json!({"op":"group","id":g,"members":["two","three"],"name":"team"}),
+        )
+        .unwrap();
+        let private = json!({"op":"send","id":Uuid::new_v4(),"to":"two","text":"hello"});
+        let group = json!({"op":"send","id":Uuid::new_v4(),"to":to,"text":"comment","task":{"id":Uuid::new_v4(),"title":"topic"}});
+        for msg in [&private, &group, &private] {
+            call(&mut s, a, msg.clone()).unwrap();
+        }
+        drop(s);
+        let mut s = Server::open(dir.path().into()).unwrap();
+        assert_eq!(call(&mut s, a, sync.clone()), Err(AUTH));
+        let b = login(&mut s, "two");
+        let rows = call(&mut s, b, sync.clone()).unwrap();
+        assert_eq!(rows["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(rows["messages"][1]["task"], group["task"]);
+        assert_eq!(
+            call(&mut s, b, json!({"op":"sync","after":2})).unwrap()["messages"],
+            json!([])
+        );
+        call(&mut s, b, json!({"op":"read","seq":1,"to":"one"})).unwrap();
+        let c = login(&mut s, "three");
+        assert_eq!(
+            call(&mut s, c, sync.clone()).unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let outsider = login(&mut s, "outside");
+        let data = call(&mut s, outsider, sync.clone()).unwrap();
+        assert_eq!(data["messages"], json!([]));
+        assert_eq!(data["groups"], json!({}));
+        assert_eq!(call(&mut s, outsider, group), Err(BAD));
+        call(&mut s, b, json!({"op":"logout"})).unwrap();
+        assert_eq!(call(&mut s, b, sync.clone()), Err(AUTH));
+        drop(s);
+        let mut s = Server::open(dir.path().into()).unwrap();
+        let b = login(&mut s, "two");
+        assert_eq!(call(&mut s, b, sync).unwrap()["read"]["one"], 1);
+    }
+    #[test]
+    fn invalid_store_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.json");
+        fs::write(&path, "{").unwrap();
+        assert!(Server::open(dir.path().into()).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "{");
+    }
+}
