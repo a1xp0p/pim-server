@@ -19,10 +19,14 @@ use std::{
 use uuid::Uuid;
 mod config;
 mod panel;
+#[cfg(windows)]
+mod service;
 mod tasks;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Account {
+    #[serde(default)]
+    blocked: bool,
     #[serde(default)]
     id: Uuid,
     salt: Uuid,
@@ -185,28 +189,39 @@ impl Server {
             password.as_bytes(),
             &mut hash,
         );
-        let id = self
+        // Смена пароля не снимает блокировку и не меняет связи с задачами.
+        let mut next = self
             .data
             .users
             .get(&user)
-            .map(|a| a.id)
-            .unwrap_or_else(Uuid::new_v4);
-        let read = self
-            .data
-            .users
-            .remove(&user)
-            .map(|a| a.read)
-            .unwrap_or_default();
-        self.data.users.insert(
-            user,
-            Account {
-                id,
+            .cloned()
+            .unwrap_or_else(|| Account {
+                id: Uuid::new_v4(),
+                blocked: false,
                 salt,
                 hash,
-                read,
-            },
-        );
-        self.save()
+                read: Map::new(),
+            });
+        next.salt = salt;
+        next.hash = hash;
+        self.commit_account(user, next)
+    }
+    fn commit_account(&mut self, user: String, next: Account) -> io::Result<()> {
+        let old = self.data.users.insert(user.clone(), next);
+        // Отзываем все ключи только после успешной записи на диск.
+        if let Err(e) = self.save() {
+            if let Some(old) = old {
+                self.data.users.insert(user, old);
+            } else {
+                self.data.users.remove(&user);
+            }
+            return Err(e);
+        }
+        self.sessions.retain(|_, (login, _)| *login != user);
+        self.monitor
+            .seen
+            .retain(|key, _| self.sessions.contains_key(key));
+        Ok(())
     }
     // Для личной переписки ключ диалога у получателя — логин отправителя.
     fn channel<'a>(&self, m: &'a Message, user: &str) -> Option<&'a str> {
@@ -230,7 +245,12 @@ impl Server {
         let t = now();
         self.sessions.retain(|_, (_, until)| *until > t);
         if let Request::Login { user, password } = req {
-            let a = self.data.users.get(&user).ok_or(AUTH)?;
+            let a = self
+                .data
+                .users
+                .get(&user)
+                .filter(|a| !a.blocked)
+                .ok_or(AUTH)?;
             pbkdf2::verify(
                 pbkdf2::PBKDF2_HMAC_SHA256,
                 ROUNDS,
@@ -390,30 +410,43 @@ async fn api(State(s): State<Shared>, Json(e): Json<Envelope>) -> Result<Json<Va
     .await
     .map_err(|_| DISK)?
 }
+fn client_api(server: Shared) -> Router {
+    Router::new()
+        .route("/v1", post(api))
+        .layer(DefaultBodyLimit::max(256 * 1024))
+        .merge(
+            Router::new()
+                .route("/v1/files", post(api))
+                .layer(DefaultBodyLimit::max(90 * 1024 * 1024)),
+        )
+        .with_state(server)
+}
 async fn serve(listener: tokio::net::TcpListener, server: Shared) -> io::Result<()> {
     println!(
         "PIM {} · http://{}",
         env!("CARGO_PKG_VERSION"),
         listener.local_addr()?
     );
-    axum::serve(
-        listener,
-        Router::new()
-            .route("/v1", post(api))
-            .layer(DefaultBodyLimit::max(256 * 1024))
-            .merge(
-                Router::new()
-                    .route("/v1/files", post(api))
-                    .layer(DefaultBodyLimit::max(90 * 1024 * 1024)),
-            )
-            .with_state(server),
-    )
-    .await
+    axum::serve(listener, client_api(server)).await
 }
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args == ["service"] {
+        return service::dispatch();
+    }
+    if let [cmd, addr, dir] = args.as_slice()
+        && cmd == "worker"
+    {
+        return panel::worker(addr, dir).await;
+    }
+    if let [cmd, file] = args.as_slice()
+        && cmd == "panel"
+    {
+        return panel::headless(PathBuf::from(file)).await;
+    }
     if args.is_empty() || args.first().is_some_and(|s| s == "gui") {
         let manual = match args.as_slice() {
             [] | [_] => None,
@@ -426,17 +459,8 @@ async fn main() -> io::Result<()> {
             )),
             _ => return Err(io::Error::other("pim-server gui IP:PORT DIR")),
         };
-        let mut startup = config::Startup::load(config::location()?, manual)?;
-        let service = startup.connect().await;
-        if let Some(problem) = &startup.problem {
-            eprintln!("{problem}")
-        }
-        // Панель работает на отдельном порту даже при неудачном старте чатов.
-        panel::start(service.as_ref().map(|(_, server)| server.clone()), startup).await?;
-        return match service {
-            Some((listener, server)) => serve(listener, server).await,
-            None => std::future::pending().await,
-        };
+        let startup = config::Startup::load(config::location()?, manual)?;
+        return panel::start(startup, Uuid::new_v4(), true).await;
     }
     let [cmd, arg, dir] = args.as_slice() else {
         return Err(io::Error::other(

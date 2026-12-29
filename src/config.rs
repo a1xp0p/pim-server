@@ -6,9 +6,9 @@ use tokio::net::TcpListener;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(super) struct Settings {
-    ip: IpAddr,
-    port: u16,
-    directory: PathBuf,
+    pub ip: IpAddr,
+    pub port: u16,
+    pub directory: PathBuf,
 }
 
 impl Settings {
@@ -17,8 +17,11 @@ impl Settings {
     }
 
     fn validate(&self) -> Result<(), Error> {
-        if self.port == 0 {
-            return Err((StatusCode::BAD_REQUEST, "Укажите порт от 1 до 65535"));
+        if self.port == 0 || self.port == crate::panel::PORT {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Укажите порт от 1 до 65535, кроме порта панели 48884",
+            ));
         }
         if !self.directory.is_absolute() {
             return Err((
@@ -32,8 +35,8 @@ impl Settings {
 
 pub(super) struct Startup {
     file: PathBuf,
-    current: Settings,
-    saved: Option<Settings>,
+    pub current: Settings,
+    pub saved: Option<Settings>,
     pub problem: Option<String>,
 }
 
@@ -47,6 +50,21 @@ pub(super) fn location() -> io::Result<PathBuf> {
 }
 
 impl Startup {
+    // Рабочий процесс получает только уже выбранный адрес и каталог.
+    // Состояние службы не зависит от профиля Windows текущего пользователя.
+    pub fn worker(addr: SocketAddr, directory: PathBuf) -> Self {
+        let current = Settings {
+            ip: addr.ip(),
+            port: addr.port(),
+            directory,
+        };
+        Self {
+            file: PathBuf::new(),
+            saved: Some(current.clone()),
+            current,
+            problem: None,
+        }
+    }
     pub fn load(file: PathBuf, manual: Option<(SocketAddr, PathBuf)>) -> io::Result<Self> {
         let mut problem = None;
         let saved = match fs::read(&file) {
@@ -94,6 +112,13 @@ impl Startup {
         self.current.address().to_string()
     }
 
+    pub fn activate(&mut self) {
+        if let Some(next) = self.saved.clone() {
+            self.current = next;
+        }
+        self.problem = None;
+    }
+
     pub fn status(&self) -> Value {
         json!({"current":self.current,"saved":self.saved,"problem":self.problem})
     }
@@ -110,6 +135,15 @@ impl Startup {
             port,
             directory: directory.trim().into(),
         };
+        // Не разрешаем сетевому запросу заставить службу обращаться к чужой SMB-шаре.
+        #[cfg(windows)]
+        if !matches!(next.directory.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)))
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Укажите каталог на локальном диске",
+            ));
+        }
         next.validate()?;
         // Создаём выбранную папку при явном сохранении. Переписку не копируем
         // и не заменяем, даже если в другой папке уже есть своя база.

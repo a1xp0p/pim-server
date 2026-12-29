@@ -1,13 +1,17 @@
-//! Локальная панель администратора слушает собственный порт на loopback.
+//! Панель привязана к IP сервера и переживает остановку рабочего процесса.
 //! На клиентском порту нет ни страницы панели, ни команд администратора.
 use super::*;
 use axum::{http::HeaderMap, response::Html, routing::get};
 use std::collections::{BTreeSet, VecDeque};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::process::{Child, ChildStdout, Stdio};
+pub(super) const PORT: u16 = 48884;
 
 #[derive(Default)]
 pub(super) struct Monitor {
     events: VecDeque<Value>,
-    seen: Map<Uuid, u64>,
+    pub(super) seen: Map<Uuid, u64>,
 }
 impl Monitor {
     // В журнал попадают только названия операций и проверенные логины.
@@ -69,8 +73,7 @@ impl Server {
         result
     }
     fn create_user(&mut self, user: String, password: String) -> Result<(), Error> {
-        // Команда user в консоли допускает сброс пароля. Форма создания
-        // никогда не заменяет существующий аккаунт, даже при двойном запросе.
+        // Повторная отправка формы создания не меняет чужой пароль.
         if self.data.users.contains_key(&user) {
             return Err((StatusCode::CONFLICT, "Этот логин уже занят"));
         }
@@ -88,6 +91,40 @@ impl Server {
         self.monitor.event("Создан пользователь", &user);
         Ok(())
     }
+    fn manage(&mut self, cmd: Command) -> Result<(), Error> {
+        let missing = (StatusCode::NOT_FOUND, "Пользователь не найден");
+        match cmd {
+            Command::Status => {}
+            Command::Create { user, password } => self.create_user(user, password)?,
+            Command::Password { user, password } => {
+                if !self.data.users.contains_key(&user) {
+                    return Err(missing);
+                }
+                if password.trim().is_empty() {
+                    return Err((StatusCode::BAD_REQUEST, "Введите новый пароль"));
+                }
+                self.account(user.clone(), password).map_err(|_| DISK)?;
+                self.monitor.event("Изменён пароль", &user);
+            }
+            Command::Block { user, blocked } => {
+                let mut next = self.data.users.get(&user).ok_or(missing)?.clone();
+                if next.blocked != blocked {
+                    next.blocked = blocked;
+                    self.commit_account(user.clone(), next).map_err(|_| DISK)?;
+                    self.monitor.event(
+                        if blocked {
+                            "Вход заблокирован"
+                        } else {
+                            "Вход разрешён"
+                        },
+                        &user,
+                    );
+                }
+            }
+            _ => return Err(BAD),
+        }
+        Ok(())
+    }
     fn overview(&self, address: &str, since: u64) -> Value {
         let t = now();
         // Живой клиент опрашивает сервер каждые три секунды. Не считаем
@@ -102,22 +139,18 @@ impl Server {
             .map(|(user, _)| user)
             .collect();
         json!({"version":env!("CARGO_PKG_VERSION"),"buildDate":env!("PIM_DATE"),"address":address,"uptime":t.saturating_sub(since),
-            "users":self.data.users.keys().collect::<Vec<_>>(),"online":online,"messages":self.data.messages.len(),
+            "users":self.data.users.keys().collect::<Vec<_>>(),"blocked":self.data.users.iter().filter(|(_,a)|a.blocked).map(|(name,_)|name).collect::<Vec<_>>(),"online":online,"messages":self.data.messages.len(),
             "groups":self.data.groups.len(),"events":self.monitor.events})
     }
 }
 
-#[derive(Clone)]
-struct Panel {
-    server: Option<Shared>,
-    startup: Arc<Mutex<config::Startup>>,
-    since: u64,
-    key: Uuid,
-}
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Command {
     Status,
+    Start,
+    Stop,
+    Restart,
     Configure {
         ip: String,
         port: u16,
@@ -127,42 +160,299 @@ enum Command {
         user: String,
         password: String,
     },
+    Password {
+        user: String,
+        password: String,
+    },
+    Block {
+        user: String,
+        blocked: bool,
+    },
+}
+type Failure = (StatusCode, String);
+fn failure(e: Error) -> Failure {
+    (e.0, e.1.into())
+}
+
+// Между службой и сервером нет дополнительного сетевого порта.
+// Запросы передаются через унаследованные каналы, без паролей в аргументах.
+fn send_line(out: &mut impl Write, body: &impl Serialize) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, body)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+pub(super) async fn worker(addr: &str, dir: &str) -> io::Result<()> {
+    let mut startup = config::Startup::worker(
+        addr.parse()
+            .map_err(|_| io::Error::other("Проверьте адрес"))?,
+        dir.into(),
+    );
+    let Some((listener, server)) = startup.connect().await else {
+        return send_line(&mut io::stdout(), &json!({"error":startup.problem}));
+    };
+    let since = now();
+    server.lock().unwrap().monitor.event("Сервер запущен", "");
+    let (end, done) = tokio::sync::oneshot::channel::<()>();
+    let app = client_api(server.clone());
+    let api = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = done.await;
+            })
+            .await
+    });
+    let process = || -> io::Result<()> {
+        let mut out = io::stdout().lock();
+        send_line(&mut out, &json!({"port":startup.current.port}))?;
+        for input in io::stdin().lock().lines() {
+            let cmd: Command = serde_json::from_str(&input?)?;
+            let reply = {
+                let mut s = server
+                    .lock()
+                    .map_err(|_| io::Error::other("Ошибка сервера"))?;
+                match s.manage(cmd) {
+                    Ok(()) => s.overview(&startup.address(), since),
+                    Err((code, text)) => json!({"error":text,"code":code.as_u16()}),
+                }
+            };
+            send_line(&mut out, &reply)?;
+        }
+        Ok(())
+    };
+    // EOF при остановке или сбое управляющего процесса. Даём текущим
+    // обращениям завершиться. Runtime ожидает незаконченные записи на диск.
+    let result = process();
+    let _ = end.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(8), api).await;
+    result
+}
+
+struct Worker {
+    child: Child,
+    output: BufReader<ChildStdout>,
+}
+impl Worker {
+    fn read(&mut self) -> io::Result<Value> {
+        let mut line = String::new();
+        if self.output.read_line(&mut line)? == 0 {
+            return Err(io::Error::other("Сервер завершил работу"));
+        }
+        Ok(serde_json::from_str(&line)?)
+    }
+    fn request(&mut self, cmd: Command) -> io::Result<Value> {
+        send_line(
+            self.child
+                .stdin
+                .as_mut()
+                .ok_or_else(|| io::Error::other("Сервер остановлен"))?,
+            &cmd,
+        )?;
+        self.read()
+    }
+    fn stop(&mut self) -> io::Result<()> {
+        drop(self.child.stdin.take());
+        self.child.wait()?;
+        Ok(())
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+struct Controller {
+    startup: config::Startup,
+    executable: PathBuf,
+    worker: Option<Worker>,
+    switch: tokio::sync::mpsc::UnboundedSender<TcpListener>,
+    panel_addr: SocketAddr,
+    managed: bool,
+    closing: bool,
+    waiting_ip: bool,
+}
+fn bind(ip: std::net::IpAddr) -> io::Result<TcpListener> {
+    let listener = TcpListener::bind(SocketAddr::new(ip, PORT))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+impl Controller {
+    fn launch(&mut self) -> io::Result<()> {
+        let dir = &self.startup.current.directory;
+        if self.startup.saved.is_none() && !self.managed {
+            fs::create_dir_all(dir)?
+        }
+        if !dir.is_dir() {
+            return Err(io::Error::other(
+                "Каталог данных недоступен. Проверьте путь и права доступа.",
+            ));
+        }
+        if self.startup.current.port == PORT {
+            return Err(io::Error::other("Порт 48884 занят панелью"));
+        }
+        let mut command = std::process::Command::new(&self.executable);
+        command
+            .arg("worker")
+            .arg(self.startup.address())
+            .arg(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        let mut child = command.spawn()?;
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let mut worker = Worker { child, output };
+        let reply = worker.read()?;
+        if let Some(message) = reply["error"].as_str() {
+            return Err(io::Error::other(message.to_string()));
+        }
+        self.startup.current.port = reply["port"]
+            .as_u64()
+            .ok_or_else(|| io::Error::other("Несовместимая версия сервера"))?
+            as u16;
+        self.worker = Some(worker);
+        self.startup.problem = None;
+        Ok(())
+    }
+    fn stop(&mut self) -> io::Result<()> {
+        if let Some(mut worker) = self.worker.take() {
+            worker.stop()?;
+        }
+        Ok(())
+    }
+    // Сначала проверяем новый IP. Если он недоступен, сохраняем старую
+    // работающую панель, чтобы администратор мог исправить настройки.
+    fn restart(&mut self) -> Result<(), Failure> {
+        if self.startup.saved.is_none() && self.startup.problem.is_some() && self.managed {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Сохраните корректные настройки запуска".into(),
+            ));
+        }
+        let ip = self
+            .startup
+            .saved
+            .as_ref()
+            .unwrap_or(&self.startup.current)
+            .ip;
+        let next = if ip != self.panel_addr.ip() {
+            Some(bind(ip).map_err(|e| {
+                (
+                    StatusCode::CONFLICT,
+                    format!("Не удалось открыть панель на {ip}. {e}"),
+                )
+            })?)
+        } else {
+            None
+        };
+        self.stop().map_err(|_| failure(DISK))?;
+        self.waiting_ip = false;
+        self.startup.activate();
+        if let Some(listener) = next {
+            self.switch.send(listener).map_err(|_| failure(DISK))?;
+            self.panel_addr = SocketAddr::new(ip, PORT);
+        }
+        if let Err(e) = self.launch() {
+            self.startup.problem = Some(e.to_string())
+        }
+        Ok(())
+    }
+    fn handle(&mut self, cmd: Command) -> Result<Value, Failure> {
+        if self.closing {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Служба останавливается".into(),
+            ));
+        }
+        let cmd = match cmd {
+            Command::Configure {
+                ip,
+                port,
+                directory,
+            } => {
+                self.startup
+                    .configure(ip, port, directory)
+                    .map_err(failure)?;
+                Command::Status
+            }
+            Command::Start | Command::Restart => {
+                if matches!(cmd, Command::Restart) || self.worker.is_none() {
+                    self.restart()?
+                }
+                Command::Status
+            }
+            Command::Stop => {
+                self.waiting_ip = false;
+                self.stop().map_err(|_| failure(DISK))?;
+                Command::Status
+            }
+            other => other,
+        };
+        let mut reply = json!({"version":env!("CARGO_PKG_VERSION"),"buildDate":env!("PIM_DATE"),"users":[],"blocked":[],"online":[],"groups":"—","messages":"—","events":[]});
+        if let Some(worker) = &mut self.worker {
+            let read_only = matches!(cmd, Command::Status);
+            match worker.request(cmd) {
+                Ok(data) => {
+                    if let Some(message) = data["error"].as_str() {
+                        return Err((
+                            StatusCode::from_u16(data["code"].as_u64().unwrap_or(500) as u16)
+                                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                            message.to_owned(),
+                        ));
+                    }
+                    reply = data;
+                }
+                Err(e) => {
+                    self.worker.take();
+                    self.startup.problem = Some(e.to_string());
+                    if !read_only {
+                        return Err(failure(DISK));
+                    }
+                }
+            }
+        } else if !matches!(cmd, Command::Status) {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "Сервер остановлен".into()));
+        }
+        reply["startup"] = self.startup.status();
+        reply["running"] = json!(self.worker.is_some());
+        reply["panel"] = json!(self.panel_addr.to_string());
+        reply["managed"] = json!(self.managed);
+        Ok(reply)
+    }
+}
+#[derive(Clone)]
+struct Panel {
+    control: Arc<Mutex<Controller>>,
+    key: Uuid,
 }
 async fn admin(
     State(p): State<Panel>,
     headers: HeaderMap,
     Json(cmd): Json<Command>,
-) -> Result<Json<Value>, Error> {
+) -> Result<Json<Value>, Failure> {
     if headers
         .get("x-pim-admin")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<Uuid>().ok())
         != Some(p.key)
     {
-        return Err((StatusCode::FORBIDDEN, "Откройте панель из окна сервера"));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Введите ключ панели управления".into(),
+        ));
     }
     tokio::task::spawn_blocking(move || {
-        // Проверка каталога может занять время. Не удерживаем блокировку
-        // хранилища сообщений при сохранении параметров следующего запуска.
-        let mut startup=p.startup.lock().map_err(|_|DISK)?;
-        let changed=matches!(cmd,Command::Configure{..});
-        if let Command::Configure{ip,port,directory}=cmd{
-            startup.configure(ip,port,directory)?;
-        }else if let Command::Create{user,password}=cmd{
-            p.server.as_ref().ok_or((StatusCode::SERVICE_UNAVAILABLE,"Сервер остановлен"))?.lock().map_err(|_|DISK)?.create_user(user,password)?;
-        }
-        let mut reply=if let Some(server)=&p.server{
-            let mut s=server.lock().map_err(|_|DISK)?;
-            if changed {s.monitor.event("Сохранены настройки запуска","")}
-            s.overview(&startup.address(),p.since)
-        }else{
-            json!({"version":env!("CARGO_PKG_VERSION"),"buildDate":env!("PIM_DATE"),"users":[],"online":[],"groups":"—","messages":"—","events":[]})
-        };
-        reply["startup"]=startup.status();
-        Ok(Json(reply))
+        p.control
+            .lock()
+            .map_err(|_| failure(DISK))?
+            .handle(cmd)
+            .map(Json)
     })
     .await
-    .map_err(|_| DISK)?
+    .map_err(|_| failure(DISK))?
 }
 async fn page() -> impl axum::response::IntoResponse {
     (
@@ -181,7 +471,7 @@ fn launch(url: &str) {
     #[cfg(windows)]
     {
         let wide: Vec<_> = url.encode_utf16().chain([0]).collect();
-        // Строка составлена только из loopback, назначенного порта и UUID.
+        // Строка составлена из числового адреса, порта панели и UUID.
         let result = unsafe {
             windows_sys::Win32::UI::Shell::ShellExecuteW(
                 std::ptr::null_mut(),
@@ -211,110 +501,230 @@ fn launch(url: &str) {
     eprintln!("Не удалось открыть браузер. Повторите запуск панели клавишей Enter.")
 }
 
-pub(super) async fn start(server: Option<Shared>, startup: config::Startup) -> io::Result<()> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let key = Uuid::new_v4();
-    // Фрагмент URL не отправляется HTTP-серверу и не попадает в журнал.
-    let url = format!("http://{}/#{key}", listener.local_addr()?);
-    if let Some(s) = &server {
-        s.lock()
-            .map_err(|_| io::Error::other("Ошибка запуска"))?
-            .monitor
-            .event("Сервер запущен", "");
+// В службе ключ создаётся один раз установщиком в защищённом каталоге.
+// По HTTP его не выдаём даже при запросе с самого сервера.
+pub(super) async fn headless(file: PathBuf) -> io::Result<()> {
+    let key = fs::read_to_string(file.with_file_name("admin.key"))?
+        .trim()
+        .parse::<Uuid>()
+        .map_err(|_| io::Error::other("Повреждён ключ панели"))?;
+    if key.is_nil() || !file.is_file() {
+        return Err(io::Error::other("Проверьте настройки службы"));
     }
-    let panel = Panel {
-        server,
-        startup: Arc::new(Mutex::new(startup)),
-        since: now(),
-        key,
+    start(config::Startup::load(file, None)?, key, false).await
+}
+
+pub(super) static STOP: tokio::sync::Notify = tokio::sync::Notify::const_new();
+pub(super) async fn start(startup: config::Startup, key: Uuid, gui: bool) -> io::Result<()> {
+    let mut executable = std::env::current_exe()?;
+    if !gui {
+        executable.set_file_name(if cfg!(windows) {
+            "pim-server.exe"
+        } else {
+            "pim-server"
+        });
+    }
+    let (switch, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+    let mut listener = bind(startup.current.ip).or_else(|e| {
+        if e.kind() == io::ErrorKind::AddrNotAvailable {
+            bind(std::net::Ipv4Addr::LOCALHOST.into())
+        } else {
+            Err(e)
+        }
+    })?;
+    let panel_addr = listener.local_addr()?;
+    let waiting_ip = panel_addr.ip() != startup.current.ip;
+    let mut controller = Controller {
+        startup,
+        executable,
+        worker: None,
+        switch,
+        panel_addr,
+        managed: !gui,
+        closing: false,
+        waiting_ip,
     };
+    if waiting_ip {
+        controller.startup.problem =
+            Some("Ожидание сетевого адреса сервера. Повтор через 5 секунд.".into());
+    } else if controller.startup.problem.is_none()
+        && let Err(e) = controller.launch()
+    {
+        controller.startup.problem = Some(e.to_string())
+    }
+    let control = Arc::new(Mutex::new(controller));
+    // При старте Windows адаптер VPN может появиться позже службы.
+    // До его появления доступна только локальная панель восстановления.
+    if waiting_ip {
+        let recovery = control.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let state = recovery.clone();
+                let retry = tokio::task::spawn_blocking(move || {
+                    let Ok(mut c) = state.lock() else {
+                        return false;
+                    };
+                    if c.closing || !c.waiting_ip {
+                        return false;
+                    }
+                    c.restart().is_err()
+                })
+                .await;
+                if !matches!(retry, Ok(true)) {
+                    break;
+                }
+            }
+        });
+    }
     let app = Router::new()
         .route("/", get(page))
         .route("/admin", post(admin))
         .layer(DefaultBodyLimit::max(16 * 1024))
-        .with_state(panel);
-    tokio::spawn(async move {
-        if let Err(err) = axum::serve(listener, app).await {
-            eprintln!("Панель остановлена: {err}")
-        }
-    });
-    println!("Enter — открыть панель в браузере. Ctrl+C — остановить сервер.");
-    std::thread::spawn(move || {
-        launch(&url);
-        for line in io::stdin().lines().map_while(Result::ok) {
-            if line.trim().is_empty() {
-                launch(&url)
+        .with_state(Panel {
+            control: control.clone(),
+            key,
+        });
+    if gui {
+        println!("Панель http://{panel_addr}/ · Enter — открыть в браузере, Ctrl+C — выход.");
+        let state = control.clone();
+        std::thread::spawn(move || {
+            let show = || {
+                let Ok(c) = state.lock() else { return };
+                let mut addr = c.panel_addr;
+                drop(c);
+                if addr.ip().is_unspecified() {
+                    addr.set_ip(if addr.is_ipv4() {
+                        std::net::Ipv4Addr::LOCALHOST.into()
+                    } else {
+                        std::net::Ipv6Addr::LOCALHOST.into()
+                    })
+                }
+                launch(&format!("http://{addr}/#{key}"))
+            };
+            show();
+            for line in io::stdin().lines().map_while(Result::ok) {
+                if line.trim().is_empty() {
+                    show()
+                }
             }
+        });
+    }
+    #[cfg(windows)]
+    if !gui {
+        crate::service::ready();
+    }
+    loop {
+        let tcp = tokio::net::TcpListener::from_std(listener)?;
+        let router = app.clone();
+        let (shutdown, done) = tokio::sync::oneshot::channel::<()>();
+        let mut http = tokio::spawn(async move {
+            axum::serve(tcp, router)
+                .with_graceful_shutdown(async {
+                    let _ = done.await;
+                })
+                .await
+        });
+        tokio::select! {
+            _=STOP.notified()=>{
+                let _=shutdown.send(());
+                let mut controller=control.lock().map_err(|_|io::Error::other("Ошибка управления"))?;
+                controller.closing=true;
+                return controller.stop()
+            },
+            Some(next)=incoming.recv()=>{
+                // Уже принятый HTTP-запрос получит ответ с новым адресом.
+                let _=shutdown.send(());
+                listener=next
+            },
+            result=&mut http=>return result?,
         }
-    });
-    Ok(())
+    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn panel_access_create_and_activity() {
+    #[test]
+    fn password_block_and_sessions() {
         let dir = tempfile::tempdir().unwrap();
-        let server = Arc::new(Mutex::new(Server::open(dir.path().into()).unwrap()));
-        let panel = Panel {
-            server: Some(server.clone()),
-            startup: Arc::new(Mutex::new(
-                config::Startup::load(dir.path().join("settings.json"), None).unwrap(),
-            )),
-            key: Uuid::new_v4(),
-            since: now(),
-        };
-        let create = || {
-            Json(Command::Create {
-                user: "test".into(),
-                password: "example-only".into(),
-            })
-        };
-        assert_eq!(
-            admin(State(panel.clone()), HeaderMap::new(), create())
-                .await
-                .unwrap_err()
-                .0,
-            StatusCode::FORBIDDEN
-        );
-        let mut headers = HeaderMap::new();
-        headers.insert("x-pim-admin", panel.key.to_string().parse().unwrap());
-        let reply = admin(State(panel.clone()), headers.clone(), create())
-            .await
-            .unwrap()
-            .0;
-        assert_eq!(reply["users"], json!(["test"]));
-        let duplicate = Json(Command::Create {
-            user: "test".into(),
-            password: "other".into(),
-        });
-        assert_eq!(
-            admin(State(panel), headers, duplicate).await.unwrap_err().0,
-            StatusCode::CONFLICT
-        );
-        drop(server);
-        // Проверяем пароль после повторного чтения файла, а не только в памяти.
         let mut s = Server::open(dir.path().into()).unwrap();
-        let login = s
-            .tracked(
+        let user = "test".to_string();
+        let login = |s: &mut Server, p: &str| {
+            s.tracked(
                 None,
                 Request::Login {
-                    user: "test".into(),
-                    password: "example-only".into(),
+                    user: user.clone(),
+                    password: p.into(),
                 },
             )
+        };
+        s.create_user(user.clone(), "old".into()).unwrap();
+        let id = s.data.users[&user].id;
+        assert_eq!(
+            s.create_user(user.clone(), "other".into()).unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+        let token = login(&mut s, "old").unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .parse()
             .unwrap();
-        let token = login["token"].as_str().unwrap();
+        s.manage(Command::Password {
+            user: user.clone(),
+            password: "new".into(),
+        })
+        .unwrap();
+        assert_eq!(s.handle(Some(token), Request::Sync { after: 0 }), Err(AUTH));
+        assert_eq!(login(&mut s, "old"), Err(AUTH));
+        let token = login(&mut s, "new").unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        s.manage(Command::Block {
+            user: user.clone(),
+            blocked: true,
+        })
+        .unwrap();
+        assert_eq!(s.handle(Some(token), Request::Sync { after: 0 }), Err(AUTH));
+        s.account(user.clone(), "third".into()).unwrap();
+        drop(s);
+        let mut s = Server::open(dir.path().into()).unwrap();
+        assert_eq!(s.data.users[&user].id, id);
+        assert_eq!(login(&mut s, "third"), Err(AUTH));
+        s.manage(Command::Block {
+            user: user.clone(),
+            blocked: false,
+        })
+        .unwrap();
+        let token = login(&mut s, "third").unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
         let reply = s.overview("localhost", now());
         assert_eq!(reply["online"], json!(["test"]));
-        assert_eq!(reply["events"][0]["kind"], "Вход");
-        for private in [token, "example-only", "hash", "salt"] {
-            assert!(!reply.to_string().contains(private))
+        for secret in ["third", "hash", "salt"] {
+            assert!(!reply.to_string().contains(secret))
         }
-        s.tracked(Some(token.parse().unwrap()), Request::Logout)
-            .unwrap();
-        assert_eq!(s.overview("localhost", now())["online"], json!([]));
+        // При ошибке записи не меняются ни пароль, ни действующий сеанс.
+        s.file = dir.path().to_path_buf();
+        assert_eq!(
+            s.manage(Command::Password {
+                user: user.clone(),
+                password: "bad".into()
+            }),
+            Err(DISK)
+        );
+        assert_eq!(
+            s.manage(Command::Block {
+                user: user.clone(),
+                blocked: true
+            }),
+            Err(DISK)
+        );
+        assert!(s.handle(Some(token), Request::Sync { after: 0 }).is_ok());
+        assert!(login(&mut s, "third").is_ok());
     }
     #[test]
     fn bounded_events_and_write_failure() {
