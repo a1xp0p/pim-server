@@ -1,5 +1,7 @@
 # Сервер PIM 0.8.12
 
+[Скачать PIM Server 0.8.12 для Windows x64](https://github.com/a1xp0p/pim-server/releases/tag/v0.8.12). ZIP содержит pim-server.exe и Install-PimServer.ps1. Для замены рабочего процесса через панель доступен отдельный EXE.
+
 Для небольшой команды в доверенной сети или WireGuard. Для обмена файлами в чатах нужны клиенты 0.8.12. Для сборки выполните `cargo build --release --locked` в корне проекта. Скопируйте `target/release/pim-server.exe` и `Install-PimServer.ps1` в одну папку.
 
 ## Установка службы Windows
