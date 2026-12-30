@@ -19,6 +19,7 @@ use std::{
 use uuid::Uuid;
 mod chat_files;
 mod config;
+mod membership;
 mod panel;
 #[cfg(windows)]
 mod service;
@@ -52,14 +53,20 @@ struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file: Option<chat_files::FileInfo>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Group {
+    #[serde(default)]
+    owner: String,
+    #[serde(default)]
+    changes: Vec<membership::Change>,
     name: String,
     members: Vec<String>,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Data {
     users: Map<String, Account>,
+    #[serde(default)]
+    invitations: Map<Uuid, membership::Invite>,
     groups: Map<Uuid, Group>,
     messages: Vec<Message>,
 }
@@ -114,6 +121,28 @@ enum Request {
         id: Uuid,
         name: String,
         members: Vec<String>,
+    },
+    History {
+        id: Uuid,
+        after: usize,
+        until: usize,
+    },
+    Member {
+        id: Uuid,
+        guest: String,
+        revision: usize,
+        change: Uuid,
+        remove: bool,
+    },
+    Invite {
+        id: Uuid,
+        peer: String,
+        guest: String,
+        until: usize,
+    },
+    Decide {
+        id: Uuid,
+        accept: bool,
     },
     ChatFile {
         seq: usize,
@@ -233,12 +262,14 @@ impl Server {
     }
     // Для личной переписки ключ диалога у получателя — логин отправителя.
     fn channel<'a>(&self, m: &'a Message, user: &str) -> Option<&'a str> {
+        // Даже автор не получает старые файлы после исключения из группы.
+        if m.to.starts_with('@') {
+            return self.group_member(&m.to, user).then_some(&m.to);
+        }
         if m.from == user {
             Some(&m.to)
         } else if m.to == user {
             Some(&m.from)
-        } else if self.group_member(&m.to, user) {
-            Some(&m.to)
         } else {
             None
         }
@@ -283,6 +314,21 @@ impl Server {
             Request::Logout => {
                 self.sessions.remove(&key);
             }
+            Request::History { id, after, until } => return self.history(&user, id, after, until),
+            Request::Member {
+                id,
+                guest,
+                revision,
+                change,
+                remove,
+            } => return self.member_change(&user, id, guest, revision, change, remove),
+            Request::Invite {
+                id,
+                peer,
+                guest,
+                until,
+            } => return self.invite(user, id, peer, guest, until),
+            Request::Decide { id, accept } => return self.decide(&user, id, accept),
             Request::Sync { after } => {
                 // Журнал — долговечная очередь. Курсор передаёт конкретный клиент, поэтому
                 // чтение на одном устройстве не лишает остальные устройства истории.
@@ -310,7 +356,7 @@ impl Server {
                     .map(|(id, r)| (id, r.revision()))
                     .collect();
                 return Ok(
-                    json!({"accounts":accounts,"tasks":tasks,"users":d.users.keys().collect::<Vec<_>>(),"groups":groups,"messages":rows,"cursor":cursor,"more":cursor<d.messages.len(),"read":d.users[&user].read}),
+                    json!({"membership":true,"invitations":d.invitations.iter().filter(|(_,v)|v.peer==user && v.accepted.is_none()).collect::<Map<_,_>>(),"accounts":accounts,"tasks":tasks,"users":d.users.keys().collect::<Vec<_>>(),"groups":groups,"messages":rows,"cursor":cursor,"more":cursor<d.messages.len(),"read":d.users[&user].read}),
                 );
             }
             Request::Group {
@@ -318,7 +364,10 @@ impl Server {
                 name,
                 mut members,
             } => {
-                members.push(user);
+                if d.invitations.contains_key(&id) {
+                    return Err(BAD);
+                }
+                members.push(user.clone());
                 members.sort();
                 members.dedup();
                 if members.len() < 2
@@ -335,7 +384,15 @@ impl Server {
                         Err(BAD)
                     };
                 }
-                self.data.groups.insert(id, Group { name, members });
+                self.data.groups.insert(
+                    id,
+                    Group {
+                        name,
+                        members,
+                        owner: user,
+                        changes: vec![],
+                    },
+                );
                 if self.save().is_err() {
                     self.data.groups.remove(&id);
                     return Err(DISK);
@@ -476,6 +533,21 @@ async fn main() -> io::Result<()> {
         && cmd == "panel"
     {
         return panel::headless(PathBuf::from(file)).await;
+    }
+    // Для старых групп без владельца назначение выполняется локально на остановленной базе.
+    if let [cmd, id, login, dir] = args.as_slice()
+        && cmd == "group-owner"
+    {
+        let mut server = Server::open(dir.into())?;
+        let key = Uuid::parse_str(id).map_err(io::Error::other)?;
+        let group = server
+            .data
+            .groups
+            .get_mut(&key)
+            .filter(|g| g.members.contains(login))
+            .ok_or_else(|| io::Error::other("Выберите участника группы"))?;
+        group.owner = login.clone();
+        return server.save();
     }
     if args.is_empty() || args.first().is_some_and(|s| s == "gui") {
         let manual = match args.as_slice() {
@@ -703,6 +775,86 @@ mod tests {
         let mut s = Server::open(dir.path().into()).unwrap();
         let b = login(&mut s, "two");
         assert_eq!(call(&mut s, b, sync).unwrap()["read"]["one"], 1);
+    }
+    #[test]
+    fn membership_backfill_consent_and_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Server::open(dir.path().into()).unwrap();
+        for name in ["one", "two", "third"] {
+            s.account(name.into(), "test".into()).unwrap()
+        }
+        let owner = login(&mut s, "one");
+        let peer = login(&mut s, "two");
+        let guest = login(&mut s, "third");
+        let group = Uuid::new_v4();
+        let room = format!("@{group}");
+        call(
+            &mut s,
+            owner,
+            json!({"op":"group","id":group,"members":["two"],"name":"test"}),
+        )
+        .unwrap();
+        let file = |to: &str| json!({"op":"sendfile","id":Uuid::new_v4(),"to":to,"text":"test","file":{"name":"x.bin","bytes":"AAEC/w=="}});
+        call(&mut s, owner, file(&room)).unwrap();
+        for i in 2..=101 {
+            s.data.messages.push(Message {
+                seq: i,
+                id: Uuid::new_v4(),
+                at: now(),
+                to: room.clone(),
+                from: "two".into(),
+                text: "sample".into(),
+                task: None,
+                file: None,
+            })
+        }
+        let history = |after| json!({"op":"history","id":group,"after":after,"until":101});
+        let member = |revision, remove| json!({"op":"member","id":group,"guest":"third","revision":revision,"remove":remove,"change":Uuid::new_v4()});
+        let change = member(0, false);
+        assert!(call(&mut s, guest, history(0)).is_err());
+        assert!(call(&mut s, peer, change.clone()).is_err());
+        call(&mut s, owner, change.clone()).unwrap();
+        call(&mut s, owner, change).unwrap();
+        assert!(call(&mut s, owner, member(0, true)).is_err());
+        let download = json!({"op":"chatfile","seq":1});
+        for token in [guest, login(&mut s, "third")] {
+            assert_eq!(
+                call(&mut s, token, history(0)).unwrap()["messages"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                100
+            );
+            assert_eq!(
+                call(&mut s, token, history(100)).unwrap()["messages"][0]["seq"],
+                101
+            );
+            assert!(call(&mut s, token, download.clone()).is_ok())
+        }
+        call(&mut s, owner, member(1, true)).unwrap();
+        assert!(call(&mut s, guest, download).is_err());
+        assert!(call(&mut s, guest, history(0)).is_err());
+        call(&mut s, owner, file("two")).unwrap();
+        let invite = |id| json!({"op":"invite","id":id,"peer":"two","guest":"third","until":102});
+        let decide = |id, accept| json!({"op":"decide","id":id,"accept":accept});
+        let no = Uuid::new_v4();
+        call(&mut s, owner, invite(no)).unwrap();
+        call(&mut s, peer, decide(no, false)).unwrap();
+        assert!(call(&mut s, peer, decide(no, true)).is_err());
+        let yes = Uuid::new_v4();
+        call(&mut s, owner, invite(yes)).unwrap();
+        call(&mut s, owner, file("two")).unwrap();
+        assert!(call(&mut s, guest, decide(yes, true)).is_err());
+        call(&mut s, peer, decide(yes, true)).unwrap();
+        call(&mut s, peer, decide(yes, true)).unwrap();
+        drop(s);
+        let mut s = Server::open(dir.path().into()).unwrap();
+        let guest = login(&mut s, "third");
+        let reply = call(&mut s, guest, json!({"op":"sync","after":0})).unwrap();
+        assert_eq!(reply["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(reply["messages"][0]["seq"], 104);
+        assert!(call(&mut s, guest, json!({"op":"chatfile","seq":104})).is_ok());
+        assert!(call(&mut s, guest, json!({"op":"chatfile","seq":103})).is_err());
     }
     #[test]
     fn invalid_store_is_never_replaced() {

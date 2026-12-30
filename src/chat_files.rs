@@ -13,7 +13,7 @@ pub(super) struct Decoded {
     name: String,
     data: Vec<u8>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct FileInfo {
     id: Uuid,
     name: String,

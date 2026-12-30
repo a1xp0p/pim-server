@@ -39,6 +39,10 @@ impl Server {
             Request::Task { .. } | Request::Upload { .. } | Request::Download { .. } => "",
             Request::Login { .. } => "Вход",
             Request::Logout => "Выход",
+            Request::Member { .. } | Request::Invite { .. } | Request::Decide { .. } => {
+                "Участники чата"
+            }
+            Request::History { .. } => "",
             Request::Group { .. } => "Создание группы",
             Request::Send { .. } => "Отправка сообщения",
             Request::Read { .. } | Request::Sync { .. } | Request::ChatFile { .. } => "",
