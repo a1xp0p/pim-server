@@ -1,10 +1,14 @@
-# PIM Server 1.1.7
+<img src="panel.svg" alt="Значок панели управления" width="88">
 
-[Скачать установщик Windows x64](https://github.com/a1xp0p/pim-server/releases/download/v1.1.7/pim-server-1.1.7-windows-x64-setup.exe) · [Релиз и SHA-256](https://github.com/a1xp0p/pim-server/releases/tag/v1.1.7) · [Возможности сервера с иллюстрациями](docs/1.1.2/README.md)
+# PIM Server 1.1.8
+
+В сборке 1.1.8 ярлыки рабочего стола и меню «Пуск» используют [значок панели](panel.ico) с десятью размерами от 16 до 256 пикселей. Обновление через мастер заменяет значок автоматически.
+
+[Скачать опубликованную версию 1.1.7 для Windows x64](https://github.com/a1xp0p/pim-server/releases/download/v1.1.7/pim-server-1.1.7-windows-x64-setup.exe) · [Релиз и SHA-256](https://github.com/a1xp0p/pim-server/releases/tag/v1.1.7) · [Возможности сервера с иллюстрациями](docs/1.1.2/README.md)
 
 ## Установка на Windows x64
 
-1. Запустите **pim-server-1.1.7-windows-x64-setup.exe** и подтвердите запрос Windows. PowerShell для установки не требуется.
+1. Запустите установщик PIM Server и подтвердите запрос Windows. PowerShell для установки не требуется.
 2. При первой установке выберите пустую папку программ и отдельную папку данных на локальном диске. По умолчанию мастер предлагает `%ProgramFiles%\PIM Server` и `%ProgramData%\PIM Server\Data`. Пустая папка данных означает новую базу. Для переноса используйте копию данных остановленного сервера.
 3. Откройте **PIM Server — Панель управления** на рабочем столе или в меню «Пуск». Для первого входа администратору понадобится ключ из `state\admin.key` в папке программ. Не передавайте этот ключ другим пользователям.
 4. Проверьте состояние сервера и папку данных. Начальный адрес панели — http://127.0.0.1:48884/, клиентов — 127.0.0.1:8940. Измените IP в настройках панели для доступа из доверенной сети или через VPN. Не открывайте HTTP в интернет.
@@ -27,7 +31,7 @@
 
 ## Сборка установщика
 
-На Windows x64 выполните `cargo build --release --locked` и `ISCC.exe /DVersion=1.1.7 PimServer.iss` из каталога сервера. Нужен Inno Setup 6 с русским языковым файлом. Готовый EXE появится в `target\package`.
+На Windows x64 выполните `cargo build --release --locked` и `ISCC.exe /DVersion=1.1.8 PimServer.iss` из каталога сервера. Нужен Inno Setup 6 с русским языковым файлом. Готовый EXE появится в `target\package`.
 
 ## Панель управления
 

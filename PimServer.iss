@@ -18,7 +18,8 @@ PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
-UninstallDisplayIcon={app}\pim-control.exe
+SetupIconFile=panel.ico
+UninstallDisplayIcon={app}\panel.ico
 OutputDir=target\package
 OutputBaseFilename=pim-server-{#Version}-windows-x64-setup
 Compression=lzma2/normal
@@ -36,14 +37,17 @@ Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 ; Обе программы создаёт помощник из одной проверенной копии сервера.
 Source: "target\release\pim-server.exe"; Flags: dontcopy
 
+; Оба ярлыка используют общий многоразмерный значок без изменения пути запуска.
+Source: "panel.ico"; DestDir: "{app}"; Flags: ignoreversion
+
 [Registry]
 Root: HKLM; Subkey: "SOFTWARE\Classes\pim-server-folder"; ValueType: string; ValueData: "URL:PIM Server folder"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SOFTWARE\Classes\pim-server-folder"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKLM; Subkey: "SOFTWARE\Classes\pim-server-folder\shell\open\command"; ValueType: string; ValueData: """{app}\pim-control.exe"" request-folder"
 
 [Icons]
-Name: "{commondesktop}\PIM Server — Панель управления"; Filename: "{app}\pim-control.exe"; Parameters: "open-panel"; WorkingDir: "{app}"; Flags: runminimized
-Name: "{commonprograms}\PIM Server — Панель управления"; Filename: "{app}\pim-control.exe"; Parameters: "open-panel"; WorkingDir: "{app}"; Flags: runminimized
+Name: "{commondesktop}\PIM Server — Панель управления"; Filename: "{app}\pim-control.exe"; Parameters: "open-panel"; IconFilename: "{app}\panel.ico"; WorkingDir: "{app}"; Flags: runminimized
+Name: "{commonprograms}\PIM Server — Панель управления"; Filename: "{app}\pim-control.exe"; Parameters: "open-panel"; IconFilename: "{app}\panel.ico"; WorkingDir: "{app}"; Flags: runminimized
 
 [UninstallDelete]
 Type: files; Name: "{app}\pim-control.exe"
