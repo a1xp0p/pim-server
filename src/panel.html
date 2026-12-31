@@ -50,11 +50,10 @@ label{display:block;margin:16px 0 6px}input{display:block;width:100%;margin-top:
 #useCurrent{color:var(--green);border:0;padding:4px 0;margin-top:12px}
 #configure{font-weight:600}
 #chooser{width:min(590px,96%)}
-#chooser .row,.storage{flex-wrap:wrap}
-.storage,.dirField{display:flex;align-items:center;gap:8px}
+#chooser .row{flex-wrap:wrap}
+.dirField{display:flex;align-items:center;gap:8px}
 .dirField input{min-width:0;margin:0}
-#moveData,#moveSettings{color:var(--green);font-weight:600}
-#moveData{padding:4px 8px;font-size:14px}
+#moveSettings{color:var(--green);font-weight:600}
 #from,#path,#chosen,#pickError,#decision small{overflow-wrap:anywhere}
 #from{margin:8px 0}
 #path{margin:12px 0 6px;font-weight:600}
@@ -80,10 +79,70 @@ label{display:block;margin:16px 0 6px}input{display:block;width:100%;margin-top:
 #software p{font-size:14px;margin-top:3px;overflow-wrap:anywhere}
 #software .bad{color:#9e342b}
 #software a{color:var(--green);font-size:14px;margin-left:10px}
+/* Общие заголовки раскрывающихся разделов панели. */
+.security{margin:0 0 16px}
+.security summary{display:flex;align-items:center;gap:12px;padding:17px 20px;cursor:pointer;font-size:18px;font-weight:600;list-style:none}
+.security summary::-webkit-details-marker{display:none}
+.security summary:hover,.security tbody tr:hover{background:#f6faf9}
+.security summary:focus-visible{outline:2px solid #54aa99;outline-offset:-3px}
+.security summary:after{content:"";width:8px;height:8px;border:solid var(--muted);border-width:0 2px 2px 0;transform:rotate(45deg);margin:-4px 4px 0 auto;flex:none}
+.security details[open]>summary:after{transform:rotate(225deg);margin-top:4px}
+.security svg{width:36px;height:36px;padding:7px;flex:none;color:var(--green);background:#e7f5f0;border-radius:10px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round}
+.counter{font-size:13px;font-weight:600;background:#edf2f3;color:#45616b;border-radius:16px;padding:3px 10px}
+.counter.ready{background:#d9f1e7;color:#10614c}
+.counter.warn{background:#fff1d2;color:#854c10}
+.tlsBody,.sessions{border-top:1px solid var(--line)}
+.tlsBody{padding:20px}
+#tlsState{background:var(--paper);border-radius:10px;padding:12px 16px;display:grid;gap:5px;overflow-wrap:anywhere}
+#tlsState code{font-size:13px;color:#425c66}
+.fields{display:grid;grid-template-columns:minmax(0,1fr) 150px;gap:16px}
+.fields label{min-width:0;font-weight:600}
+.fields input,.fields small{font-weight:400}
+.fields small{display:block;margin-top:5px}
+.remote{display:flex;align-items:center;gap:9px;margin:10px 0}
+#tlsAdmin{width:17px;height:17px;accent-color:var(--green);margin:0;flex:none}
+.tlsActions{display:flex;gap:9px;flex-wrap:wrap;margin-top:16px}
+#profile{color:var(--green);font-weight:600;margin-left:auto}
+#archive{margin-top:20px;border-top:1px solid var(--line)}
+#archive summary{padding:16px 3px 0;color:var(--green);font-size:15px}
+#archive p{margin-top:12px}
+#archive .fields{grid-template-columns:repeat(2,minmax(0,1fr))}
+#archive input[type=file]{padding:6px;font-size:14px}
+#archive input::file-selector-button{border:0;border-radius:5px;color:var(--green);background:#e7f5f0;cursor:pointer;padding:6px 10px;margin-right:10px}
+#tlsMessage:not(:empty),.tlsBody a,#qrCode{display:block;margin-top:14px;color:var(--green)}
+#tlsMessage.bad{color:#9e342b;padding:10px;border-radius:8px}
+#qrCode{max-width:100%;height:auto}
+.sessions{max-height:45vh;overflow:auto}
+.sessions table{width:100%;border-spacing:0;text-align:left;font-variant-numeric:tabular-nums}
+.sessions th,.sessions td{padding:12px 20px;overflow-wrap:anywhere}
+.sessions th{position:sticky;top:0;background:var(--paper);font-size:14px;color:#48616b;font-weight:600}
+.sessions tr+tr td{border-top:1px solid #edf1f1}
+.sessions :is(td,th):last-child{text-align:right}
+.sessions td:first-child{font-weight:600}
+.sessions code{background:var(--paper);border-radius:5px;padding:3px 6px}
+.sessions button{color:#a03930;border-color:#ecd5d2;font-size:14px;padding:6px 13px}
+.sessions button:hover{background:#fff2ef}
+.sessions .empty{padding:26px}
+@media(max-width:850px){
+ #profile{margin-left:0}
+ .sessions :is(th,td){padding:10px}
+}
+@media(max-width:680px){
+ .security summary{padding:14px;gap:8px;font-size:16px;flex-wrap:wrap}
+ .tlsBody{padding:14px}
+ .fields,#archive .fields{grid-template-columns:1fr;gap:0}
+ .tlsActions button{width:100%}
+ .sessions table,.sessions tbody{display:block}
+ .sessions thead{position:absolute;clip-path:inset(100%);width:1px;height:1px;overflow:hidden}
+ .sessions tr{display:grid;gap:6px;padding:14px}
+ .sessions tr+tr{border-top:1px solid var(--line)}
+ .sessions tr td,.sessions tr+tr td{display:flex;justify-content:space-between;gap:10px;text-align:right;padding:0;border:0}
+ .sessions td:before{content:attr(data-label);font-size:14px;font-weight:400;color:var(--muted);flex:none}
+}
 </style></head>
 <body><header><div class="bar"><div class="brand"><svg width="32" height="32" viewBox="0 0 64 64" stroke="#a3d8c8" fill="none" stroke-width="4"><path d="M32 5 59 32 32 59 5 32Z M20 32 29 41 45 24"/></svg>PIM<span>Управление сервером</span></div><span id="version"></span></div></header>
 <main><div class="row"><div><h1>Состояние сервера</h1><p class="dim" id="address"></p></div><div class="row"><span id="state" class="off" role="status">Подключение…</span><button id="configure" disabled>Настройки сервера</button></div></div>
-<div class="storage"><p id="folder"></p><button id="moveData" type="button" hidden>Переместить данные в другую папку</button></div><p id="pending" hidden role="status"></p>
+<p id="folder"></p><p id="pending" hidden role="status"></p>
 <div class="controls"><button id="start" disabled class="primary">Запустить</button><button id="stop" disabled>Остановить</button><button id="restart" disabled>Перезапустить</button><small id="mode"></small><button id="exit">Выйти</button></div>
 <p id="notice" role="status"></p>
 <div id="software" hidden>
@@ -93,24 +152,36 @@ label{display:block;margin:16px 0 6px}input{display:block;width:100%;margin-top:
  <button type="button" id="installUpdate" class="primary" hidden>Обновить</button>
 </div>
 <dl><div><dt>Пользователи</dt><dd id="total">—</dd></div><div><dt>Сейчас в сети</dt><dd id="online">—</dd></div><div><dt>Группы</dt><dd id="groups">—</dd></div><div><dt>Сообщения</dt><dd id="messages">—</dd></div></dl>
-<section style="margin:14px 0">
-<details id="transport"><summary style="cursor:pointer;font-weight:650">Безопасность и HTTPS</summary>
-<p id="tlsState" style="overflow-wrap:anywhere"></p>
-<label>Адреса сервера через запятую · первый попадёт в QR-код<input id="tlsNames" placeholder="pim.example.ru, 192.168.1.10"></label>
-<div class="row"><label>Порт HTTPS<input type="number" id="tlsPort" min="1" max="65535" value="8941"></label>
-<label><input type="checkbox" id="tlsHttp" style="width:auto"> Сохранить HTTP на время перехода</label>
-<label><input type="checkbox" id="tlsAdmin" style="width:auto"> Удалённая панель HTTPS на 48885</label></div>
-<p>HTTP передаёт пароли открытым текстом. Локальная панель остаётся на 127.0.0.1:48884. После сохранения перезапустите клиентский сервер. Удалённая панель применяет настройки сразу.</p>
-<div class="row"><button id="issue" class="primary">Выпустить сертификат PIM</button><button id="tlsSettings">Применить с текущим сертификатом</button><button id="profile">QR-код и файл подключения</button></div>
-<details><summary>Импорт и резервная копия</summary>
-<p>Для PEM выберите цепочку от серверного сертификата и отдельный закрытый ключ PEM. Для PFX или архива нужен один файл и пароль.</p>
+<section class="security">
+<details id="transport">
+<summary><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2 3.5 5.5V11Q4 18 12 22Q20 18 20.5 11V5.5Z M8 12l3 3 5-6"/></svg>Безопасность и HTTPS <span id="tlsBadge" class="counter"></span></summary>
+<div class="tlsBody">
+<div id="tlsState"></div>
+<div class="fields">
+<label>Адреса сервера<input id="tlsNames" placeholder="pim.example.ru, 192.168.1.10"><small>Укажите адреса через запятую. Первый попадёт в QR-код.</small></label>
+<label>Порт HTTPS<input type="number" id="tlsPort" min="1" max="65535" value="8941"></label>
+</div>
+<label class="remote"><input type="checkbox" id="tlsAdmin">Удалённая панель HTTPS на порту 48885</label>
+<p class="dim">Изменения удалённой панели применяются сразу. Локальная панель остаётся на 127.0.0.1:48884.</p>
+<div class="tlsActions"><button id="issue" class="primary">Выпустить сертификат PIM</button><button id="tlsSettings">Применить с текущим сертификатом</button><button id="profile">QR-код и файл подключения</button></div>
+<details id="archive"><summary>Импорт и резервная копия</summary>
+<p class="dim">Для PEM выберите цепочку, начиная с сертификата сервера, и отдельный закрытый ключ. Для PFX или резервной копии нужны один файл и пароль.</p>
+<div class="fields">
 <label>Сертификат или архив<input type="file" id="certFile"></label>
 <label>Закрытый ключ PEM<input type="file" id="keyFile"></label>
-<label>Пароль PFX или архива (для новой копии от 12 символов)<input type="password" id="tlsPassword" autocomplete="new-password"></label>
-<div class="row"><button id="pem">Импорт PEM / CRT</button><button id="pfx">Импорт PFX / P12</button><button id="backup">Скачать зашифрованную копию</button><button id="restore">Восстановить из копии</button></div></details>
-<p id="tlsMessage" role="status"></p><a id="rootPem" hidden>Скачать открытый корень PEM</a><canvas id="qrCode" hidden style="max-width:100%;height:auto"></canvas><a id="downloadTls" hidden>Скачать</a>
-</details>
-<details><summary>Активные сеансы</summary><div id="clients"></div></details></section>
+</div>
+<label>Пароль PFX или архива<input type="password" id="tlsPassword" autocomplete="new-password" placeholder="Для новой копии — от 12 символов"></label>
+<div class="tlsActions"><button id="pem">Импорт PEM / CRT</button><button id="pfx">Импорт PFX / P12</button><button id="backup">Скачать зашифрованную копию</button><button id="restore">Восстановить из копии</button></div></details>
+<p id="tlsMessage" role="status"></p><a id="rootPem" hidden>Скачать открытый корень PEM</a><canvas id="qrCode" hidden></canvas><a id="downloadTls" hidden>Скачать</a>
+</div></details></section>
+<section class="security"><details>
+<summary id="sessionTitle"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="15" height="12" rx="2"/><path d="M9 16v4M5 20h8"/><rect x="15" y="10" width="7" height="11" rx="1.5" fill="#e7f5f0"/><path d="M18 18h1"/></svg>Активные сеансы <span id="sessionCount" class="counter">0</span></summary>
+<div class="sessions">
+<table aria-labelledby="sessionTitle" id="sessionTable" hidden>
+<thead><tr><th scope="col">Пользователь</th><th scope="col">IP-адрес</th><th scope="col">Последняя активность</th><th scope="col">ID сеанса</th><th scope="col">Действие</th></tr></thead>
+<tbody id="clients"></tbody></table>
+<p class="empty" id="noClients">Нет активных сеансов</p>
+</div></details></section>
 <div class="cols"><section><div class="row"><h2>Пользователи</h2><button id="new" disabled class="primary">＋ Создать</button></div><div id="people"></div></section>
 <section><div class="row"><h2>Журнал событий</h2><select id="filter" aria-label="Фильтр журнала"><option>Все события</option><option>Только ошибки</option></select></div><div id="events"></div></section></div>
 <footer>Обновление каждые 3 секунды · До 250 событий текущего запуска · Остановка клиентского сервера оставляет панель доступной.</footer></main>
@@ -167,7 +238,7 @@ let key=location.hash.slice(1)||sessionStorage.getItem('panel');
 if(key)sessionStorage.setItem('panel',key);
 history.replaceState(null,'','/');
 let events=[],revision=0,startup,busy=false;
-const controls=['start','stop','restart','new','configure','moveData'];
+const controls=['start','stop','restart','new','configure'];
 function notice(text,error=false){el('notice').className=error?'bad':'';el('notice').textContent=text}
 function lock(){
  key='';sessionStorage.removeItem('panel');revision++;
@@ -202,36 +273,76 @@ function drawLog(){
 }
 el('filter').onchange=drawLog;
 let loadedTls=false;
+// Обновляем строки по ID, чтобы опрос сервера не сбивал фокус с кнопки отзыва.
+function drawSessions(clients){
+ const list=el('clients'),headers=el('sessionTable').tHead.rows[0].cells;
+ const previous=new Map([...list.rows].map(row=>[row.dataset.id,row]));
+ el('sessionCount').textContent=clients.length;
+ el('sessionTable').hidden=!clients.length;
+ el('noClients').hidden=!!clients.length;
+ for(const c of clients){
+  let row=previous.get(c.id);
+  if(!row){
+   row=list.insertRow();row.dataset.id=c.id;
+   for(const header of headers)row.insertCell().dataset.label=header.textContent;
+   row.cells[0].textContent=c.user;
+   row.cells[1].textContent=c.ip||'—';
+   row.cells[3].append(node('code',c.id.slice(0,8)));
+   const stop=node('button','Отозвать');
+   const description=[c.user,c.ip,c.id.slice(0,8)].join(' · ');
+   stop.setAttribute('aria-label','Отозвать сеанс '+description);
+   stop.onclick=()=>ask('Завершить сеанс?',description,()=>execute({op:'revoke',id:c.id},'Сеанс отозван'));
+   row.cells[4].append(stop)
+  }
+  row.cells[2].textContent=c.seen?new Date(c.seen*1000).toLocaleString('ru-RU'):'—';
+  previous.delete(c.id)
+ }
+ for(const row of previous.values())row.remove()
+}
 function drawSecurity(s){
- const t=s.tls;
- el('tlsState').textContent=t?.error||(t?'HTTPS · '+t.names.join(', ')+' · порт '+t.port+' · до '+new Date(t.expires*1000).toLocaleDateString('ru')+(t.hash?' · Центр PIM SHA-256 '+t.hash:' · Внешний сертификат')+(t.http?' · HTTP разрешён':' · HTTP выключен в настройках'):'HTTPS пока не настроен');
- if(t?.admin)el('tlsState').textContent+=s.remoteReady?' · Удалённая панель доступна':' · Удалённая панель не запущена, проверьте порт 48885';
+ const t=s.tls,badge=el('tlsBadge'),state=el('tlsState');
+ const expired=t?.expires&&t.expires*1000<=Date.now();
+ badge.textContent=t?.error?'Ошибка':!t?'Не настроен':expired?'Срок истёк':'Настроен';
+ badge.className='counter'+(!t?'':t.error||expired?' warn':' ready');
+ state.replaceChildren();
+ if(t?.error||!t)state.append(node('p',t?.error||'Выпустите сертификат PIM или импортируйте свой. HTTP передаёт пароли открытым текстом.'));
+ else{
+  state.append(node('strong',t.names.join(', ')+' · порт '+t.port));
+  const until=t.expires?new Date(t.expires*1000).toLocaleDateString('ru-RU'):'неизвестен';
+  state.append(node('p',(t.hash?'Центр PIM':'Внешний сертификат')+' · Срок действия до '+until+' · '+(t.http?'HTTP разрешён в настройках':'Только HTTPS')));
+  if(t.hash)state.append(node('code','SHA-256 · '+t.hash));
+  if(t.admin)state.append(node('p',s.remoteReady?'Удалённая панель доступна':'Удалённая панель не запущена, проверьте порт 48885'))
+ }
  if(!loadedTls){
   el('tlsNames').value=t?.names?.join(', ')||s.startup.current.ip;
-  el('tlsPort').value=t?.port||8941;el('tlsHttp').checked=!!t?.http;el('tlsAdmin').checked=!!t?.admin;loadedTls=true
+  el('tlsPort').value=t?.port||8941;el('tlsAdmin').checked=!!t?.admin;loadedTls=true
  }
- const list=el('clients');list.replaceChildren();
- for(const c of s.clients||[]){
-  const row=node('div','','row'),stop=node('button','Отозвать');
-  stop.onclick=()=>ask('Завершить сеанс?',c.user+' · '+c.ip,()=>execute({op:'revoke',id:c.id},'Сеанс отозван'));
-  row.append(node('span',c.user+' · '+c.ip+' · '+(c.seen?new Date(c.seen*1000).toLocaleString('ru'):'')+' · '+c.id.slice(0,8)),stop);list.append(row)
- }
- if(!list.children.length)list.textContent='Нет активных сеансов'
+ drawSessions(s.clients||[])
 }
+// Enter переводит фокус между видимыми полями без запуска операций с ключами.
+el('transport').onkeydown=e=>{
+ if(e.key!=='Enter'||e.isComposing||!e.target.matches('input'))return;
+ e.preventDefault();
+ const fields=[...el('transport').querySelectorAll('input,button')].filter(f=>f.getClientRects().length);
+ fields[(fields.indexOf(e.target)+1)%fields.length].focus()
+};
 async function file64(id){
  const file=el(id).files[0];if(!file||file.size>160000)throw Error('Выберите файл размером до 160 КБ');
  const bytes=new Uint8Array(await file.arrayBuffer());let str='';for(const b of bytes)str+=String.fromCharCode(b);return btoa(str)
 }
 for(const action of ['issue','settings','profile','pem','pfx','backup','restore'])el(action==="settings"?"tlsSettings":action).onclick=async()=>{
  if(busy)return;
- if(!['profile','backup'].includes(action)&&!confirm('Сохранить параметры HTTPS? Сделайте резервную копию перед заменой ключей.'))return;
+ // Архив содержит собственные параметры транспорта, остальные изменения отключают HTTP.
+ const warning=action==='restore'?'Восстановить ключи и параметры из копии? В ней может быть разрешён HTTP.':'Сохранить параметры HTTPS? После перезапуска клиенты по HTTP не смогут подключиться.';
+ if(!['profile','backup'].includes(action)&&!confirm(warning+' Сделайте резервную копию перед заменой ключей.'))return;
  busy=true;revision++;
  const link=el('downloadTls'),canvas=el('qrCode'),msg=el('tlsMessage');
+ msg.className='';msg.textContent='';
  const rootPem=el('rootPem');
  if(rootPem.href)URL.revokeObjectURL(rootPem.href);
  if(link.href)URL.revokeObjectURL(link.href);link.hidden=canvas.hidden=rootPem.hidden=true;
  try{
-  const input={action,port:Number(el('tlsPort').value),names:el('tlsNames').value,http:el('tlsHttp').checked,admin:el('tlsAdmin').checked};
+  const input={action,port:Number(el('tlsPort').value),names:el('tlsNames').value,http:false,admin:el('tlsAdmin').checked};
   if(['backup','restore','pfx'].includes(action))input.password=el('tlsPassword').value;
   if(['restore','pfx','pem'].includes(action))input.cert=await file64('certFile');
   if(action==='pem')input.key=await file64('keyFile');
@@ -251,7 +362,7 @@ for(const action of ['issue','settings','profile','pem','pfx','backup','restore'
    }
    msg.textContent=data.profile?'Сверьте адрес и отпечаток на устройстве.':'Храните файл и пароль раздельно.'
   }else{msg.textContent='Сохранено. Нажмите «Перезапустить» для применения.';loadedTls=false}
- }catch(e){msg.textContent=e.message}
+ }catch(e){msg.className='bad';msg.textContent=e.message}
  finally{el('tlsPassword').value='';el('certFile').value=el('keyFile').value='';busy=false;refresh()}
 };
 function draw(s){
@@ -263,8 +374,7 @@ function draw(s){
   updateInfo('Установлена версия '+updated+'. '+(s.running?'Сервер работает.':'Проверьте запуск рабочего процесса.'),!s.running)
  }
  startup=s.startup;el('accessInfo').hidden=!s.managed;
- for(const id of ['moveData','moveSettings','browse'])el(id).hidden=!s.folders;
- el('moveData').disabled=false;
+ for(const id of ['moveSettings','browse'])el(id).hidden=!s.folders;
  const {current,saved,problem}=startup;
  el('configure').disabled=false;
  el('state').className=s.running?'':'off';el('state').textContent=s.running?'Работает':'Остановлен';
@@ -478,7 +588,7 @@ function selectFolder(move){
  chooser.showModal();folders('')
 }
 el('browse').onclick=()=>selectFolder(false);
-el('moveData').onclick=el('moveSettings').onclick=()=>selectFolder(true);
+el('moveSettings').onclick=()=>selectFolder(true);
 el('up').onclick=()=>folders(locationInfo.parent||'');
 el('drives').onclick=()=>folders('');
 el('newFolder').onclick=()=>{newName.hidden=!newName.hidden;newName.value='';showTarget();if(!newName.hidden)newName.focus()};
