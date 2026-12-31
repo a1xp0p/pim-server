@@ -229,6 +229,23 @@ fn marker(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Применяем к новой папке до записи данных. Не наследуем
+/// права чтения из общедоступной родительской папки.
+pub(super) fn protect_new_data(path: &Path) -> io::Result<()> {
+    tool(
+        "icacls.exe",
+        &[
+            path.to_str().ok_or_else(|| fail("Проверьте путь"))?,
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            r"NT SERVICE\PIMServer:(OI)(CI)M",
+            "/L",
+        ],
+    )
+}
+
 fn validate_dirs(root: &Path, data: &Path) -> io::Result<()> {
     local(root).map_err(explain)?;
     local(data).map_err(explain)?;

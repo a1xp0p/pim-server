@@ -76,6 +76,47 @@ try {
     $address='http://127.0.0.2:48884'
     if ($status.panel -ne '127.0.0.2:48884' -or !(Invoke-PanelCheck @{op='status'}).running) {throw 'Смена IP'}
     if ($status.startup.current.directory -ne $copy -or !(Test-Path (Join-Path $copy 'store.json'))) {throw 'Смена папки данных'}
+    # Проверяем перенос с вложением, сохранение прежней копии и отказ без перезаписи.
+    $drives=Invoke-PanelCheck @{op='browse';directory=''}
+    if ($drives.items.path -notcontains [IO.Path]::GetPathRoot($dir)) {throw 'Диск сервера'}
+    $browse=Invoke-PanelCheck @{op='browse';directory=$root}
+    if ($browse.items.path -notcontains $copy -or $browse.items.path -contains $worker) {throw 'Список папок'}
+    Invoke-PanelCheck @{op='browse';directory='\\example.invalid\data'} 400
+    $dest=Join-Path $root 'Перенос в новую папку'
+    $file="chat-files\$([guid]::NewGuid())"
+    New-Item -ItemType Directory -Path "$copy/chat-files" | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $copy $file),[byte[]](0,127,255,1,2))
+    $sum=(Get-FileHash (Join-Path $copy $file)).Hash
+    $db=(Get-FileHash "$copy/store.json").Hash
+    Invoke-PanelCheck @{op='move';source=$copy;directory=$dir} 409
+    Invoke-PanelCheck @{op='move';source=$copy;directory="$copy\nested"} 409
+    if (!(Invoke-PanelCheck @{op='status'}).running -or (Test-Path "$copy\nested")) {throw 'Защита исходной базы'}
+    # Посторонние данные распознаются после остановки. Рабочий процесс должен восстановиться.
+    Set-Content "$copy/unexpected.txt" 'fixture'
+    Invoke-PanelCheck @{op='move';source=$copy;directory=$dest} 400
+    if (!(Invoke-PanelCheck @{op='status'}).running -or (Get-ChildItem $dest -Force)) {throw 'Откат переноса'}
+    Move-Item -LiteralPath "$copy/unexpected.txt" -Destination $root
+    $status=Invoke-PanelCheck @{op='move';source=$copy;directory=$dest;keep=$true}
+    if (!$status.running -or $status.startup.current.directory -ne $dest -or $status.users -notcontains 'demo') {throw 'Рабочая база не переключилась'}
+    if (!(Test-Path "$copy/store.json") -or (Get-FileHash "$dest/store.json").Hash -ne $db) {throw 'Копия базы'}
+    $final=Join-Path $root 'Папка после переноса'
+    $status=Invoke-PanelCheck @{op='move';source=$dest;directory=$final}
+    if (!$status.running -or (Get-ChildItem $dest -Force) -or (Get-FileHash (Join-Path $final $file)).Hash -ne $sum) {throw 'Проверка вложения'}
+    if ((Get-Content "$state/settings.json" -Raw | ConvertFrom-Json).directory -ne $final) {throw 'Путь не сохранён'}
+    if (!(Invoke-PanelCheck @{op='restart'}).running){throw 'Перезапуск после переноса'}
+    # При ошибке запуска не теряем исходный путь и не удаляем ни одну копию.
+    $null=Invoke-PanelCheck @{op='stop'}
+    $invalid=Join-Path $root 'Неверная база'
+    $failed=Join-Path $root 'Проверка отката'
+    Copy-Item -LiteralPath $final -Destination $invalid -Recurse
+    Set-Content -LiteralPath "$invalid/store.json" -Value '{' -Encoding utf8NoBOM
+    $null=Invoke-PanelCheck @{op='configure';ip='127.0.0.2';port=$port;directory=$invalid}
+    $null=Invoke-PanelCheck @{op='restart'}
+    Invoke-PanelCheck @{op='move';source=$invalid;directory=$failed} 409
+    if ((Get-Content "$state/settings.json" -Raw|ConvertFrom-Json).directory -ne $invalid -or !(Test-Path "$failed/store.json") -or !(Test-Path "$invalid/store.json")){throw 'Откат ошибки запуска'}
+    $null=Invoke-PanelCheck @{op='configure';ip='127.0.0.2';port=$port;directory=$final}
+    if (!(Invoke-PanelCheck @{op='restart'}).running){throw 'Запуск рабочей копии'}
+    Write-Output 'Выбор папки, перенос, откат, вложения и повторный запуск проверены.'
     Write-Output "Проверка PIM Server $($status.version) успешно пройдена. Панель, доступ, смена IP, перезапуск, обновление EXE."
 } finally {
     if (!$process.HasExited) {

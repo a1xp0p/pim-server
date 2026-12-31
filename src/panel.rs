@@ -152,6 +152,17 @@ impl Server {
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Command {
     Status,
+    #[cfg(windows)]
+    Browse {
+        directory: String,
+    },
+    #[cfg(windows)]
+    Move {
+        source: String,
+        directory: String,
+        #[serde(default)]
+        keep: bool,
+    },
     Start,
     Stop,
     Restart,
@@ -279,6 +290,9 @@ fn bind(ip: std::net::IpAddr) -> io::Result<TcpListener> {
     listener.set_nonblocking(true)?;
     Ok(listener)
 }
+#[cfg(windows)]
+mod folders;
+
 impl Controller {
     fn launch(&mut self) -> io::Result<()> {
         let dir = &self.startup.current.directory;
@@ -371,7 +385,20 @@ impl Controller {
                 "Служба останавливается".into(),
             ));
         }
+        #[cfg(windows)]
+        let mut moved = None;
         let cmd = match cmd {
+            #[cfg(windows)]
+            Command::Browse { directory } => return folders::browse(&directory),
+            #[cfg(windows)]
+            Command::Move {
+                source,
+                directory,
+                keep,
+            } => {
+                moved = Some(self.move_data(&source, &directory, keep)?);
+                Command::Status
+            }
             Command::Configure {
                 ip,
                 port,
@@ -424,6 +451,11 @@ impl Controller {
         reply["running"] = json!(self.worker.is_some());
         reply["panel"] = json!(self.panel_addr.to_string());
         reply["managed"] = json!(self.managed);
+        reply["folders"] = json!(cfg!(windows));
+        #[cfg(windows)]
+        if let Some(message) = moved {
+            reply["moved"] = json!(message);
+        }
         Ok(reply)
     }
 }

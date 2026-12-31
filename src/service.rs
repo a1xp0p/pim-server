@@ -45,6 +45,11 @@ pub(super) fn publish_address(addr: std::net::SocketAddr, running: bool) {
     }
 }
 
+/// Тестовая панель и консоль работают с правами текущего пользователя.
+pub(super) fn registered() -> bool {
+    !HANDLE.load(Ordering::Acquire).is_null()
+}
+
 pub(super) fn ready() {
     report(SERVICE_RUNNING, 0)
 }

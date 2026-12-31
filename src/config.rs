@@ -119,6 +119,10 @@ impl Startup {
         self.problem = None;
     }
 
+    pub(super) fn state_dir(&self) -> Option<&std::path::Path> {
+        self.file.parent()
+    }
+
     pub fn status(&self) -> Value {
         json!({"current":self.current,"saved":self.saved,"problem":self.problem})
     }
@@ -159,6 +163,12 @@ impl Startup {
         // Создаём выбранную папку при явном сохранении. Переписку не копируем
         // и не заменяем, даже если в другой папке уже есть своя база.
         access::prepare(&next.directory, self.file.parent().filter(|_| managed))?;
+        self.persist(next)
+    }
+
+    /// Проверка прав выполняется до остановки или до переключения базы.
+    /// При откате записываем прежние параметры без изменения её содержимого.
+    pub(super) fn persist(&mut self, next: Settings) -> Result<(), Error> {
         let config_error = (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Не удалось сохранить файл настроек сервера",

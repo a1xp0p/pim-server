@@ -24,19 +24,27 @@ fn error(e: io::Error) -> Error {
 // Не передаём icacls шаблоны, пути устройств, сетевые диски, потоки NTFS
 // или пути с неоднозначным представлением в Win32.
 pub(crate) fn local(path: &Path) -> Result<(), Error> {
+    local_path(path, false)
+}
+
+// Корень диска можно только просмотреть. Назначать ему права или выбирать
+// в качестве папки данных нельзя.
+pub(crate) fn local_path(path: &Path, allow_root: bool) -> Result<(), Error> {
     let raw = path.to_str().ok_or(INVALID)?;
     let bytes = raw.as_bytes();
-    if bytes.len() < 4
+    let is_root = allow_root && bytes.len() == 3;
+    if bytes.len() < 3
         || !bytes[0].is_ascii_alphabetic()
         || &bytes[1..3] != b":\\"
         || raw[3..].contains([':', '/', '*', '?', '"', '<', '>', '|'])
         || raw.chars().any(|c| {
             c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
-        || raw[3..]
-            .trim_end_matches('\\')
-            .split('\\')
-            .any(|s| s.is_empty() || s.ends_with(['.', ' ']))
+        || !is_root
+            && raw[3..]
+                .trim_end_matches('\\')
+                .split('\\')
+                .any(|s| s.is_empty() || s.ends_with(['.', ' ']))
     {
         return Err(INVALID);
     }
@@ -161,13 +169,55 @@ fn inspect_for(root: &Path, admin: bool, account: &str) -> Result<(), Error> {
 }
 
 pub(super) fn prepare_service(path: &Path, state: &Path) -> Result<(), Error> {
+    prepare_target(path, state, false)
+}
+
+/// При переносе запрещаем даже корректную, но непустую базу назначения.
+/// Это правило действует и при подтверждении с повышенными правами.
+pub(crate) fn empty(path: &Path) -> Result<(), Error> {
+    local(path)?;
+    match fs::read_dir(path) {
+        Ok(mut list) => {
+            if list.next().is_some() {
+                Err((StatusCode::CONFLICT, "Для переноса выберите пустую папку"))
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(error(e)),
+    }
+}
+
+// Если службе нельзя создать новую папку, эту же операцию выполнит
+// помощник после проверки пути и подтверждения администратором.
+fn inspect_target(path: &Path, moving: bool, admin: bool) -> Result<(), Error> {
+    if moving {
+        empty(path)?;
+    } else {
+        local(path)?;
+    }
+    if (admin || crate::service::registered()) && !path.try_exists().map_err(error)? {
+        let parent = path.parent().ok_or(INVALID)?;
+        fs::create_dir_all(parent).map_err(error)?;
+        fs::create_dir(path).map_err(error)?;
+        local(path)?;
+        if crate::setup::protect_new_data(path).is_err() {
+            let _ = fs::remove_dir(path);
+            return Err(APPROVE);
+        }
+    }
+    inspect(path, admin)
+}
+
+pub(crate) fn prepare_target(path: &Path, state: &Path, moving: bool) -> Result<(), Error> {
     let request = state.join(REQUEST);
-    let result = inspect(path, false);
+    let result = inspect_target(path, moving, false);
     if result == Err(APPROVE) {
         // Только путь и время, никаких ключей или команд. Сохраняем отдельно
         // от settings.json, чтобы отказ UAC не менял параметры запуска.
         let mut tmp = tempfile::NamedTempFile::new_in(state).map_err(|_| DENIED)?;
-        serde_json::to_writer(&mut tmp, &(now(), path)).map_err(|_| DENIED)?;
+        serde_json::to_writer(&mut tmp, &(now(), path, moving)).map_err(|_| DENIED)?;
         tmp.persist(request).map_err(|_| DENIED)?;
     } else {
         let _ = fs::remove_file(request);
@@ -215,8 +265,8 @@ pub(crate) fn helper(elevate: bool) -> io::Result<()> {
     let request = exe.with_file_name("state").join(REQUEST);
     let data = fs::read(&request)
         .ok()
-        .and_then(|b| serde_json::from_slice::<(u64, PathBuf)>(&b).ok());
-    if let Some((time, path)) = data
+        .and_then(|b| serde_json::from_slice::<(u64, PathBuf, bool)>(&b).ok());
+    if let Some((time, path, moving)) = data
         && matches!(now().checked_sub(time), Some(0..=300))
         && local(&path).is_ok()
     {
@@ -225,10 +275,10 @@ pub(crate) fn helper(elevate: bool) -> io::Result<()> {
             path.display()
         );
         if message(&prompt, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
-            match inspect(&path, true) {
+            match inspect_target(&path, moving, true) {
                 Ok(()) => {
                     message(
-                        "Права назначены. Вернитесь в панель и нажмите «Сохранить» для повторной проверки.",
+                        "Права назначены. Вернитесь в панель и повторите действие для проверки прав.",
                         MB_ICONINFORMATION,
                     );
                 }
@@ -244,7 +294,7 @@ pub(crate) fn helper(elevate: bool) -> io::Result<()> {
         }
     } else {
         message(
-            "Нет действующего запроса. Снова сохраните настройки в панели. Запрос действителен 5 минут.",
+            "Нет действующего запроса. Повторите действие в панели. Запрос действителен 5 минут.",
             MB_ICONWARNING,
         );
     }
