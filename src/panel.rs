@@ -79,12 +79,12 @@ impl Server {
         }
         result
     }
-    fn create_user(&mut self, user: String, password: String) -> Result<(), Error> {
+    fn create_user(&mut self, user: String, password: String, name: String) -> Result<(), Error> {
         // Повторная отправка формы создания не меняет чужой пароль.
         if self.data.users.contains_key(&user) {
             return Err((StatusCode::CONFLICT, "Этот логин уже занят"));
         }
-        if let Err(e) = self.account(user.clone(), password) {
+        if let Err(e) = self.save_credentials(user.clone(), password, validated_name(&name)?) {
             self.data.users.remove(&user);
             if e.kind() == io::ErrorKind::InvalidInput {
                 return Err((
@@ -121,7 +121,18 @@ impl Server {
                 self.monitor.seen.remove(&token);
                 self.monitor.event("Сеанс отозван", &user);
             }
-            Command::Create { user, password } => self.create_user(user, password)?,
+            Command::Create {
+                user,
+                password,
+                name,
+            } => self.create_user(user, password, name)?,
+            Command::Rename { user, name } => {
+                // Меняем только подпись. Логин, сеансы, права и история сохраняются.
+                let mut next = self.data.users.get(&user).ok_or(missing)?.clone();
+                next.display_name = validated_name(&name)?;
+                self.persist_account(user.clone(), next).map_err(|_| DISK)?;
+                self.monitor.event("Изменено представление", &user);
+            }
             Command::Password { user, password } => {
                 if !self.data.users.contains_key(&user) {
                     return Err(missing);
@@ -169,7 +180,7 @@ impl Server {
         let t = now();
         let online = self.online_users(t);
         json!({"version":env!("CARGO_PKG_VERSION"),"buildDate":env!("PIM_DATE"),"address":address,"uptime":t.saturating_sub(since),
-            "users":self.data.users.keys().collect::<Vec<_>>(),"blocked":self.data.users.iter().filter(|(_,a)|a.blocked).map(|(name,_)|name).collect::<Vec<_>>(),"online":online,"messages":self.data.messages.len(),
+            "displayNames":self.display_names(),"users":self.data.users.keys().collect::<Vec<_>>(),"blocked":self.data.users.iter().filter(|(_,a)|a.blocked).map(|(name,_)|name).collect::<Vec<_>>(),"online":online,"messages":self.data.messages.len(),
             "groups":self.data.groups.len(),"events":self.monitor.events,"clients":self.monitor.clients.iter().filter_map(|(token,(id,ip))|{
              let (user,until)=self.sessions.get(token)?;
              (*until>t).then(||json!({"id":id,"ip":ip,"user":user,"seen":self.monitor.seen.get(token)}))
@@ -215,7 +226,13 @@ enum Command {
         port: u16,
         directory: String,
     },
+    Rename {
+        user: String,
+        name: String,
+    },
     Create {
+        #[serde(default)]
+        name: String,
         user: String,
         password: String,
     },
@@ -910,10 +927,14 @@ mod tests {
                 },
             )
         };
-        s.create_user(user.clone(), "old".into()).unwrap();
+        s.create_user(user.clone(), "old".into(), " Анна ".into())
+            .unwrap();
+        assert_eq!(s.overview("", 0)["displayNames"][&user], "Анна");
         let id = s.data.users[&user].id;
         assert_eq!(
-            s.create_user(user.clone(), "other".into()).unwrap_err().0,
+            s.create_user(user.clone(), "other".into(), " Анна ".into())
+                .unwrap_err()
+                .0,
             StatusCode::CONFLICT
         );
         let token = login(&mut s, "old").unwrap()["token"]
@@ -921,6 +942,15 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
+        s.manage(Command::Rename {
+            user: user.clone(),
+            name: "Иван".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            s.handle(Some(token), Request::Sync { after: 0 }).unwrap()["displayNames"][&user],
+            "Иван"
+        );
         s.manage(Command::Password {
             user: user.clone(),
             password: "new".into(),
@@ -942,6 +972,7 @@ mod tests {
         s.account(user.clone(), "third".into()).unwrap();
         drop(s);
         let mut s = Server::open(dir.path().into()).unwrap();
+        assert_eq!(s.data.users[&user].display_name, "Иван");
         assert_eq!(s.data.users[&user].id, id);
         assert_eq!(login(&mut s, "third"), Err(AUTH));
         s.manage(Command::Block {
@@ -964,6 +995,14 @@ mod tests {
         }
         // При ошибке записи не меняются ни пароль, ни действующий сеанс.
         s.file = dir.path().to_path_buf();
+        assert_eq!(
+            s.manage(Command::Rename {
+                user: user.clone(),
+                name: "Новое".into()
+            }),
+            Err(DISK)
+        );
+        assert_eq!(s.data.users[&user].display_name, "Иван");
         assert_eq!(
             s.manage(Command::Password {
                 user: user.clone(),
@@ -992,7 +1031,10 @@ mod tests {
         // Каталог на месте файла имитирует сбой записи. Не оставляем
         // доступной учётную запись, которую сервер не смог сохранить.
         fs::create_dir(&s.file).unwrap();
-        assert_eq!(s.create_user("test".into(), "example".into()), Err(DISK));
+        assert_eq!(
+            s.create_user("test".into(), "example".into(), " Анна ".into()),
+            Err(DISK)
+        );
         assert!(s.data.users.is_empty());
     }
 }

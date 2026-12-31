@@ -34,8 +34,23 @@ mod tls;
 mod updates;
 mod webrtc;
 
+// Одинаковые ограничения для панели и консольного создания.
+fn validated_name(name: &str) -> Result<String, Error> {
+    let name = name.trim();
+    if name.chars().count() > 128 || name.chars().any(char::is_control) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Представление — одна строка до 128 символов",
+        ));
+    }
+    Ok(name.into())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Account {
+    // В старых файлах представления нет. Ключом учётной записи остаётся логин.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    display_name: String,
     #[serde(default)]
     blocked: bool,
     #[serde(default)]
@@ -219,6 +234,26 @@ impl Server {
         Ok(())
     }
     fn account(&mut self, user: String, password: String) -> io::Result<()> {
+        self.save_credentials(user, password, String::new())
+    }
+
+    // В справочник передаём только заполненные представления, без данных авторизации.
+    fn display_names(&self) -> Map<&String, &String> {
+        self.data
+            .users
+            .iter()
+            .filter(|(_, a)| !a.display_name.is_empty())
+            .map(|(login, a)| (login, &a.display_name))
+            .collect()
+    }
+
+    // Новое имя и пароль записываем вместе. При смене пароля сохраняем прежнее имя.
+    fn save_credentials(
+        &mut self,
+        user: String,
+        password: String,
+        display_name: String,
+    ) -> io::Result<()> {
         if user.is_empty()
             || user.len() > 64
             || !user
@@ -247,6 +282,7 @@ impl Server {
             .get(&user)
             .cloned()
             .unwrap_or_else(|| Account {
+                display_name,
                 id: Uuid::new_v4(),
                 blocked: false,
                 salt,
@@ -258,8 +294,18 @@ impl Server {
         self.commit_account(user, next)
     }
     fn commit_account(&mut self, user: String, next: Account) -> io::Result<()> {
+        // Только изменение доступа требует завершения сеансов после успешной записи.
+        self.persist_account(user.clone(), next)?;
+        self.sessions.retain(|_, (login, _)| *login != user);
+        self.monitor
+            .seen
+            .retain(|key, _| self.sessions.contains_key(key));
+        Ok(())
+    }
+
+    // Откат при ошибке одинаков для прав доступа и представления.
+    fn persist_account(&mut self, user: String, next: Account) -> io::Result<()> {
         let old = self.data.users.insert(user.clone(), next);
-        // Отзываем все ключи только после успешной записи на диск.
         if let Err(e) = self.save() {
             if let Some(old) = old {
                 self.data.users.insert(user, old);
@@ -268,10 +314,6 @@ impl Server {
             }
             return Err(e);
         }
-        self.sessions.retain(|_, (login, _)| *login != user);
-        self.monitor
-            .seen
-            .retain(|key, _| self.sessions.contains_key(key));
         Ok(())
     }
     // Для личной переписки ключ диалога у получателя — логин отправителя.
@@ -415,7 +457,7 @@ impl Server {
                     .map(|(id, r)| (id, r.revision()))
                     .collect();
                 return Ok(
-                    json!({"calls":self.calls.list(&user,key),"online":self.online_users(now()),"membership":true,"invitations":d.invitations.iter().filter(|(_,v)|v.peer==user && v.accepted.is_none()).collect::<Map<_,_>>(),"accounts":accounts,"tasks":tasks,"users":d.users.keys().collect::<Vec<_>>(),"groups":groups,"messages":rows,"cursor":cursor,"more":cursor<d.messages.len(),"read":d.users[&user].read}),
+                    json!({"calls":self.calls.list(&user,key),"online":self.online_users(now()),"membership":true,"invitations":d.invitations.iter().filter(|(_,v)|v.peer==user && v.accepted.is_none()).collect::<Map<_,_>>(),"displayNames":self.display_names(),"accounts":accounts,"tasks":tasks,"users":d.users.keys().collect::<Vec<_>>(),"groups":groups,"messages":rows,"cursor":cursor,"more":cursor<d.messages.len(),"read":d.users[&user].read}),
                 );
             }
             Request::Group {
@@ -677,14 +719,21 @@ async fn main() -> io::Result<()> {
     let mut s = Server::open(dir.into())?;
     match cmd.as_str() {
         "user" => {
-            if s.data.users.contains_key(arg) {
-                println!("Смена пароля существующего пользователя")
-            }
+            let display_name = if s.data.users.contains_key(arg) {
+                println!("Смена пароля существующего пользователя");
+                String::new()
+            } else {
+                println!("Представление (Enter — использовать логин):");
+                let mut name = String::new();
+                io::stdin().read_line(&mut name)?;
+                validated_name(&name)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.1))?
+            };
             let password = rpassword::prompt_password("Пароль: ")?;
             if password != rpassword::prompt_password("Повторите пароль: ")? {
                 return Err(io::Error::other("Пароли не совпадают"));
             }
-            s.account(arg.clone(), password)
+            s.save_credentials(arg.clone(), password, display_name)
         }
         "serve" => {
             serve(

@@ -200,6 +200,7 @@ label{display:block;margin:16px 0 6px}input{display:block;width:100%;margin-top:
 <dialog id="confirm"><form id="decision"><h2></h2><small></small><div class="row"><button type="button">Отмена</button><button class="primary">Подтвердить</button></div></form></dialog>
 <dialog id="add"><form id="form"><h2>Новый пользователь</h2><label>Логин<input required name="login" maxlength="64" autocomplete="off" autofocus></label>
 <small>Буквы, цифры, точка, дефис или подчёркивание</small>
+<label>Представление<input name="displayName" maxlength="128" autocomplete="off" placeholder="Если пусто, используется логин"></label>
 <label>Пароль<input required name="password" type="password" autocomplete="new-password" maxlength="256"></label>
 <label>Повторите пароль<input required name="repeat" type="password" autocomplete="new-password" maxlength="256"></label>
 <p id="err" role="alert"></p><div class="row"><button id="cancel" type="button">Отмена</button><button class="primary">Создать</button></div></form></dialog>
@@ -418,10 +419,13 @@ function draw(s){
  for(const user of s.users){
   const row=node('div','','who'),blocked=s.blocked.includes(user),actions=node('div','','actions');
   const password=node('button','Сменить пароль'),block=node('button',blocked?'Разблокировать':'Заблокировать');
+  const name=Object.hasOwn(s.displayNames||{},user)?s.displayNames[user]:'';
+  const rename=node('button','Представление');
+  rename.onclick=()=>editorFor(user,name);
   password.onclick=()=>editorFor(user);
   block.onclick=()=>ask(block.textContent+' · '+user,blocked?'Пользователь снова сможет войти.':'Все сеансы завершатся. Задачи и переписка сохранятся.',()=>execute({op:'block',user,blocked:!blocked},user+' · '+(blocked?'Вход разрешён':'Вход заблокирован')));
-  actions.append(password,block);
-  row.append(node('b',user),blocked?node('span','Вход запрещён','blocked'):online.has(user)?node('span','В сети','badge'):node('small','Не в сети'),actions);list.append(row)
+  actions.append(rename,password,block);
+  row.append(node('b',name?user+' · '+name:user),blocked?node('span','Вход запрещён','blocked'):online.has(user)?node('span','В сети','badge'):node('small','Не в сети'),actions);list.append(row)
  }
  if(!s.users.length)list.append(node('p',!s.running?'Запустите сервер для управления пользователями':'Создайте первую учётную запись','empty'));
  list.scrollTop=scrollPosition;
@@ -504,12 +508,18 @@ async function refresh(){
   el('address').textContent='Отображены последние данные. Проверьте консоль сервера и переоткройте панель.'
  }
 }
-function editorFor(user=''){
+function editorFor(user='',name=null){
+ // Пустая строка позволяет убрать представление. null означает отдельную смену пароля.
+ const rename=name!==null;
+ form.dataset.op=rename?'rename':user?'password':'create';
+ for(const field of [form.elements.password,form.elements.repeat])field.disabled=field.parentElement.hidden=rename;
+ form.elements.displayName.disabled=form.elements.displayName.parentElement.hidden=!!user&&!rename;
  form.reset();form.elements.login.value=user;form.elements.login.readOnly=!!user;
- form.querySelector('h2').textContent=user?'Сменить пароль':'Новый пользователь';
- form.querySelector('small').textContent=user?'Все активные сеансы завершатся. Состояние блокировки сохранится.':'Буквы, цифры, точка, дефис или подчёркивание';
+ form.elements.displayName.value=name||'';
+ form.querySelector('h2').textContent=rename?'Представление':user?'Сменить пароль':'Новый пользователь';
+ form.querySelector('small').textContent=rename?'Изменится имя в списке контактов. Логин останется прежним.':user?'Все активные сеансы завершатся. Состояние блокировки сохранится.':'Буквы, цифры, точка, дефис или подчёркивание';
  form.querySelector('.primary').textContent=user?'Сохранить':'Создать';
- notice('');dialog.showModal();if(user)form.elements.password.focus()
+ notice('');dialog.showModal();if(user)(rename?form.elements.displayName:form.elements.password).focus()
 }
 function ask(title,detail,run){
  const box=el('confirm');box.querySelector('h2').textContent=title;box.querySelector('small').textContent=detail;
@@ -654,9 +664,9 @@ form.onsubmit=async e=>{
  if(password!==form.elements.repeat.value){el('err').textContent='Пароли не совпадают';return}
  form.inert=true;
  try{
-  const reset=form.elements.login.readOnly;
-  const data=await request({op:reset?'password':'create',user,password});revision++;draw(data);
-  dialog.close();notice((reset?'Пароль изменён · ':'Создан пользователь ')+user)
+  const op=form.dataset.op,name=form.elements.displayName.value.trim();
+  const data=await request({op,user,...(op==='rename'?{}:{password}),...(op==='password'?{}:{name})});revision++;draw(data);
+  dialog.close();notice((op==='rename'?'Представление сохранено · ':op==='password'?'Пароль изменён · ':'Создан пользователь ')+user)
  }catch(err){el('err').textContent=err.message}
  finally{form.inert=false}
 };
