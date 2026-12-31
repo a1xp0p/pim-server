@@ -129,19 +129,23 @@ impl Server {
         }
         Ok(())
     }
-    fn overview(&self, address: &str, since: u64) -> Value {
-        let t = now();
+    // Панель и список контактов используют один критерий присутствия.
+    pub(super) fn online_users(&self, t: u64) -> BTreeSet<&String> {
         // Живой клиент опрашивает сервер каждые три секунды. Не считаем
         // все суточные ключи активными после закрытия окна клиента.
-        let online: BTreeSet<_> = self
-            .monitor
+        self.monitor
             .seen
             .iter()
             .filter(|(_, at)| t.saturating_sub(**at) <= 20)
             .filter_map(|(id, _)| self.sessions.get(id))
             .filter(|(_, end)| *end > t)
             .map(|(user, _)| user)
-            .collect();
+            .collect()
+    }
+
+    fn overview(&self, address: &str, since: u64) -> Value {
+        let t = now();
+        let online = self.online_users(t);
         json!({"version":env!("CARGO_PKG_VERSION"),"buildDate":env!("PIM_DATE"),"address":address,"uptime":t.saturating_sub(since),
             "users":self.data.users.keys().collect::<Vec<_>>(),"blocked":self.data.users.iter().filter(|(_,a)|a.blocked).map(|(name,_)|name).collect::<Vec<_>>(),"online":online,"messages":self.data.messages.len(),
             "groups":self.data.groups.len(),"events":self.monitor.events})
@@ -152,6 +156,12 @@ impl Server {
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Command {
     Status,
+    #[cfg(windows)]
+    CheckUpdate,
+    #[cfg(windows)]
+    Update {
+        version: String,
+    },
     #[cfg(windows)]
     Browse {
         directory: String,
@@ -379,6 +389,10 @@ impl Controller {
         Ok(())
     }
     fn handle(&mut self, cmd: Command) -> Result<Value, Failure> {
+        #[cfg(windows)]
+        if !matches!(cmd, Command::Status) && updates::installing() {
+            return Err((StatusCode::CONFLICT, "Идёт установка обновления.".into()));
+        }
         if self.closing {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -452,6 +466,8 @@ impl Controller {
         reply["panel"] = json!(self.panel_addr.to_string());
         reply["managed"] = json!(self.managed);
         reply["folders"] = json!(cfg!(windows));
+        reply["updates"] = json!(cfg!(windows));
+        reply["controlVersion"] = json!(env!("CARGO_PKG_VERSION"));
         #[cfg(windows)]
         if let Some(message) = moved {
             reply["moved"] = json!(message);
@@ -479,6 +495,48 @@ async fn admin(
             StatusCode::FORBIDDEN,
             "Введите ключ панели управления".into(),
         ));
+    }
+    #[cfg(windows)]
+    {
+        let failed = |msg: &'static str| (StatusCode::BAD_GATEWAY, msg.to_owned());
+        if matches!(cmd, Command::CheckUpdate) {
+            return updates::check().await.map(Json).map_err(failed);
+        }
+        if let Command::Update { ref version } = cmd {
+            // Не ставим обновление в очередь за переносом базы и не держим
+            // контроллер во время сетевых запросов.
+            let conflict = || {
+                (
+                    StatusCode::CONFLICT,
+                    "Сервер занят или настройки ещё не применены.".into(),
+                )
+            };
+            let check = |c: &Controller| {
+                c.managed
+                    && !c.closing
+                    && !c.waiting_ip
+                    && c.startup.saved.as_ref() == Some(&c.startup.current)
+                    && !updates::installing()
+            };
+            if !check(&*p.control.try_lock().map_err(|_| conflict())?) {
+                return Err(conflict());
+            }
+            // Не загружаем несколько копий пакета при одновременных запросах.
+            static DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let _guard = DOWNLOAD.try_lock().map_err(|_| conflict())?;
+            let data = updates::download(version).await.map_err(failed)?;
+            return tokio::task::spawn_blocking(move || {
+                let c = p.control.try_lock().map_err(|_| conflict())?;
+                if !check(&c) {
+                    return Err(conflict());
+                }
+                updates::schedule(c.startup.state_dir().ok_or_else(conflict)?, &data)
+                    .map(Json)
+                    .map_err(failed)
+            })
+            .await
+            .map_err(|_| failure(DISK))?;
+        }
     }
     tokio::task::spawn_blocking(move || {
         p.control
@@ -750,6 +808,9 @@ mod tests {
             .unwrap();
         let reply = s.overview("localhost", now());
         assert_eq!(reply["online"], json!(["test"]));
+        let sync = s.handle(Some(token), Request::Sync { after: 0 }).unwrap();
+        assert_eq!(sync["online"], reply["online"]);
+        assert!(s.online_users(now() + 21).is_empty());
         for secret in ["third", "hash", "salt"] {
             assert!(!reply.to_string().contains(secret))
         }

@@ -40,6 +40,17 @@ try {
     if (!$page.Contains('Перезапустить') -or $page.Contains($headers['X-Pim-Admin'])) {throw 'Страница управления'}
     $unauthorized=Invoke-WebRequest "$address/admin" -NoProxy -Method Post -ContentType 'application/json' -Body '{"op":"stop"}' -SkipHttpErrorCheck
     if ($unauthorized.StatusCode -ne 403) {throw 'Проверка ключа'}
+    foreach ($op in 'checkupdate','update') {
+        $denied=Invoke-WebRequest "$address/admin" -NoProxy -Method Post -ContentType 'application/json' -Body (@{op=$op;version='1.1.12'}|ConvertTo-Json) -SkipHttpErrorCheck
+        if($denied.StatusCode -ne 403){throw 'Проверка доступа к обновлениям'}
+    }
+    # Отдельный процесс панели теста не имеет прав службы и не должен запускать установку.
+    Invoke-PanelCheck @{op='update';version='1.1.12'} 502
+    if($env:PIM_CHECK_LIVE_RELEASE -eq '1'){
+        $check=Invoke-PanelCheck @{op='checkupdate'}
+        if($check.current -ne $status.controlVersion -or $check.installed){throw 'Проверка выпуска GitHub'}
+        Write-Output "Проверка GitHub через API панели $($check.current) пройдена"
+    }
     $null=Invoke-PanelCheck @{op='create';user='demo';password='test-1'}
     Invoke-PanelCheck @{op='create';user='demo';password='test-2'} 409
     $first=Invoke-ClientCheck @{op='login';user='demo';password='test-1'}

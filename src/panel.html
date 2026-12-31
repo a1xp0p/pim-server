@@ -75,12 +75,23 @@ label{display:block;margin:16px 0 6px}input{display:block;width:100%;margin-top:
 .blocked{color:#9e342b;background:#fce5de;border-radius:20px;padding:3px 9px}
 #notice{margin:12px 0;overflow-wrap:anywhere}#notice.bad,#keyError{color:#9e342b}
 #access small,#confirm small{display:block;margin:10px 0}
+#software{padding:14px 18px;display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:15px 0;background:#fff;border:1px solid var(--line);border-radius:12px}
+#software>div{flex:1;min-width:195px}
+#software p{font-size:14px;margin-top:3px;overflow-wrap:anywhere}
+#software .bad{color:#9e342b}
+#software a{color:var(--green);font-size:14px;margin-left:10px}
 </style></head>
 <body><header><div class="bar"><div class="brand"><svg width="32" height="32" viewBox="0 0 64 64" stroke="#a3d8c8" fill="none" stroke-width="4"><path d="M32 5 59 32 32 59 5 32Z M20 32 29 41 45 24"/></svg>PIM<span>Управление сервером</span></div><span id="version"></span></div></header>
 <main><div class="row"><div><h1>Состояние сервера</h1><p class="dim" id="address"></p></div><div class="row"><span id="state" class="off" role="status">Подключение…</span><button id="configure" disabled>Настройки сервера</button></div></div>
 <div class="storage"><p id="folder"></p><button id="moveData" type="button" hidden>Переместить данные в другую папку</button></div><p id="pending" hidden role="status"></p>
 <div class="controls"><button id="start" disabled class="primary">Запустить</button><button id="stop" disabled>Остановить</button><button id="restart" disabled>Перезапустить</button><small id="mode"></small><button id="exit">Выйти</button></div>
 <p id="notice" role="status"></p>
+<div id="software" hidden>
+ <div><strong>Обновления сервера</strong><a href="https://github.com/a1xp0p/pim-server/releases/latest" rel="noopener noreferrer" target="_blank">GitHub ↗</a>
+ <p class="dim" role="status" id="updateMessage">Только стабильные выпуски PIM Server для Windows x64.</p></div>
+ <button type="button" id="checkUpdate">Проверить обновления</button>
+ <button type="button" id="installUpdate" class="primary" hidden>Обновить</button>
+</div>
 <dl><div><dt>Пользователи</dt><dd id="total">—</dd></div><div><dt>Сейчас в сети</dt><dd id="online">—</dd></div><div><dt>Группы</dt><dd id="groups">—</dd></div><div><dt>Сообщения</dt><dd id="messages">—</dd></div></dl>
 <div class="cols"><section><div class="row"><h2>Пользователи</h2><button id="new" disabled class="primary">＋ Создать</button></div><div id="people"></div></section>
 <section><div class="row"><h2>Журнал событий</h2><select id="filter" aria-label="Фильтр журнала"><option>Все события</option><option>Только ошибки</option></select></div><div id="events"></div></section></div>
@@ -173,6 +184,12 @@ function drawLog(){
 }
 el('filter').onchange=drawLog;
 function draw(s){
+ updateBox.hidden=!s.updates;
+ const updated=sessionStorage.getItem('pimUpdated');
+ if(updated){
+  sessionStorage.removeItem('pimUpdated');
+  updateInfo('Установлена версия '+updated+'. '+(s.running?'Сервер работает.':'Проверьте запуск рабочего процесса.'),!s.running)
+ }
  startup=s.startup;el('accessInfo').hidden=!s.managed;
  for(const id of ['moveData','moveSettings','browse'])el(id).hidden=!s.folders;
  el('moveData').disabled=false;
@@ -203,11 +220,72 @@ function draw(s){
  events=s.events;drawLog()
 }
 async function request(data){
- const r=await fetch('/admin',{method:'POST',headers:{'Content-Type':'application/json','X-PIM-Admin':key||''},body:JSON.stringify(data),signal:data.op==='move'?undefined:AbortSignal.timeout(30000)});
+ const r=await fetch('/admin',{method:'POST',headers:{'Content-Type':'application/json','X-PIM-Admin':key||''},body:JSON.stringify(data),signal:data.op==='move'?undefined:AbortSignal.timeout(data.op==='update'?260000:30000)});
  if(r.status===403&&!el('access').open)lock();
  if(!r.ok)throw Object.assign(Error(await r.text()),{status:r.status});
  return r.json()
 }
+// Проверка выполняется сервером. В браузер не передаются файлы и команды Windows.
+let availableVersion='';
+const updateBox=el('software'),checkButton=el('checkUpdate'),installButton=el('installUpdate');
+function updateInfo(message,error=false){
+ el('updateMessage').textContent=message;
+ el('updateMessage').className=error?'bad':'dim'
+}
+checkButton.onclick=async()=>{
+ if(busy||checkButton.disabled)return;
+ installButton.hidden=true;availableVersion='';checkButton.disabled=true;
+ updateInfo('Проверяем стабильные выпуски на GitHub…');
+ try{
+  const result=await request({op:'checkupdate'});
+  if(!result.version){updateInfo('Версия '+result.current+'. Новых стабильных выпусков нет.');return}
+  availableVersion=result.version;installButton.disabled=false;
+  updateInfo('Доступна версия '+availableVersion+'. '+(result.installed?
+   'Перед установкой сохраните резервную копию. Сервер перезапустится, подключения прервутся.':
+   'Для установки одной кнопкой запустите PIM Server как службу Windows.'));
+  installButton.hidden=!result.installed;
+  installButton.textContent='Обновить до '+availableVersion
+ }catch(err){updateInfo(err.message,true)}
+ finally{checkButton.disabled=false}
+};
+async function awaitUpdate(expected){
+ busy=true;revision++;checkButton.disabled=true;installButton.hidden=true;
+ document.querySelectorAll('main button').forEach(b=>b.disabled=true);
+ const end=Date.now()+180000;
+ updateInfo('Установка версии '+expected+'. Ждём перезапуска службы…');
+ while(Date.now()<end){
+  await new Promise(resolve=>setTimeout(resolve,2500));
+  try{
+   const status=await request({op:'status'});
+   if(status.controlVersion===expected && (!status.running||status.version===expected)){
+    sessionStorage.setItem('pimUpdated',expected);
+    sessionStorage.removeItem('pimUpdating');
+    location.reload();return
+   }
+  }catch{
+   if(!key)break
+  }
+ }
+ sessionStorage.removeItem('pimUpdating');
+ checkButton.disabled=false;el('exit').disabled=false;
+ updateInfo('Не удалось подтвердить обновление. Проверьте версию службы и задание PIM Server Update в Windows.',true);
+ busy=false;refresh()
+}
+installButton.onclick=async()=>{
+ if(busy||!availableVersion)return;
+ const version=availableVersion;
+ busy=true;revision++;checkButton.disabled=installButton.disabled=true;
+ document.querySelectorAll('main button').forEach(b=>b.disabled=true);
+ updateInfo('Скачиваем установщик '+version+' и проверяем подпись…');
+ try{
+  await request({op:'update',version});
+  sessionStorage.setItem('pimUpdating',version);
+  await awaitUpdate(version)
+ }catch(err){
+  busy=false;installButton.hidden=true;checkButton.disabled=installButton.disabled=el('exit').disabled=false;
+  updateInfo(err.message,true);refresh()
+ }
+};
 async function refresh(){
  if(!key||busy)return;
  const id=++revision;
@@ -374,5 +452,8 @@ form.onsubmit=async e=>{
  }catch(err){el('err').textContent=err.message}
  finally{form.inert=false}
 };
-if(key)refresh();else lock();setInterval(refresh,3000)
+if(key&&sessionStorage.getItem('pimUpdating')){
+ updateBox.hidden=false;awaitUpdate(sessionStorage.getItem('pimUpdating'))
+}else if(key)refresh();else lock();
+setInterval(refresh,3000)
 </script></body></html>

@@ -70,6 +70,9 @@ fn run() -> io::Result<()> {
     let file = std::env::current_exe()?
         .with_file_name("state")
         .join("settings.json");
+    // К моменту остановки службы помощник уже проверил пакет в памяти
+    // и запустил установщик из собственного каталога.
+    let _ = std::fs::remove_file(file.with_file_name(crate::updates::FILE));
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

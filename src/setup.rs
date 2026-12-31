@@ -24,7 +24,7 @@ fn explain(e: Error) -> io::Error {
 }
 
 // Не ищем программы с правами администратора в рабочем каталоге.
-fn tool(name: &str, args: &[&str]) -> io::Result<()> {
+pub(super) fn tool(name: &str, args: &[&str]) -> io::Result<()> {
     let mut buf = [0u16; 512];
     // Буфер вмещает путь и завершающий ноль.
     let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;

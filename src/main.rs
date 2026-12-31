@@ -27,6 +27,8 @@ mod service;
 #[cfg(windows)]
 mod setup;
 mod tasks;
+#[cfg(windows)]
+mod updates;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Account {
@@ -359,7 +361,7 @@ impl Server {
                     .map(|(id, r)| (id, r.revision()))
                     .collect();
                 return Ok(
-                    json!({"membership":true,"invitations":d.invitations.iter().filter(|(_,v)|v.peer==user && v.accepted.is_none()).collect::<Map<_,_>>(),"accounts":accounts,"tasks":tasks,"users":d.users.keys().collect::<Vec<_>>(),"groups":groups,"messages":rows,"cursor":cursor,"more":cursor<d.messages.len(),"read":d.users[&user].read}),
+                    json!({"online":self.online_users(now()),"membership":true,"invitations":d.invitations.iter().filter(|(_,v)|v.peer==user && v.accepted.is_none()).collect::<Map<_,_>>(),"accounts":accounts,"tasks":tasks,"users":d.users.keys().collect::<Vec<_>>(),"groups":groups,"messages":rows,"cursor":cursor,"more":cursor<d.messages.len(),"read":d.users[&user].read}),
                 );
             }
             Request::Group {
@@ -528,6 +530,12 @@ async fn main() -> io::Result<()> {
         && cmd == "setup-install"
     {
         return setup::install(root, data, report);
+    }
+    #[cfg(windows)]
+    if let [cmd, state] = args.as_slice()
+        && cmd == "apply-update"
+    {
+        return updates::apply(std::path::Path::new(state));
     }
     #[cfg(windows)]
     if args == ["setup-remove"] {

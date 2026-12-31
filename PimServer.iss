@@ -40,6 +40,10 @@ Source: "target\release\pim-server.exe"; Flags: dontcopy
 ; Оба ярлыка используют общий многоразмерный значок без изменения пути запуска.
 Source: "panel.ico"; DestDir: "{app}"; Flags: ignoreversion
 
+; Версионное имя позволяет старому помощнику дождаться конца установки.
+; Код задания хранится отдельно от каталога данных и недоступен службе на запись.
+Source: "target\release\pim-server.exe"; DestDir: "{commoncf64}\PIM Server Update"; DestName: "runner-{#Version}.exe"; Flags: ignoreversion
+
 [Registry]
 Root: HKLM; Subkey: "SOFTWARE\Classes\pim-server-folder"; ValueType: string; ValueData: "URL:PIM Server folder"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SOFTWARE\Classes\pim-server-folder"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
@@ -56,6 +60,7 @@ Type: files; Name: "{app}\panel.addr"
 
 [Code]
 const
+  UpdateJob = 'PIM Server Update';
   ServiceKey = 'SYSTEM\CurrentControlSet\Services\PIMServer';
 var
   Existing, Notice: String;
@@ -87,7 +92,7 @@ end;
 function InitializeSetup(): Boolean;
 begin
   Existing := ServicePath();
-  Result := True;
+  Result := (ExpandConstant('{param:PIMUPDATE|0}') <> '1') or (Existing <> '');
 end;
 
 procedure InitializeWizard();
@@ -140,6 +145,12 @@ begin
     Result := 'Проверьте пути установки и данных.';
     exit;
   end;
+  // Не выдаём службе право изменения каталога привилегированного помощника.
+  if (Pos(Uppercase(AddBackslash(Root)),Uppercase(ExpandConstant('{commoncf64}\PIM Server Update\'))) = 1) or
+     (Pos(Uppercase(AddBackslash(Data)),Uppercase(ExpandConstant('{commoncf64}\PIM Server Update\'))) = 1) then begin
+    Result := 'Выберите папки за пределами каталога помощника обновления.';
+    exit;
+  end;
   if not Extracted then begin
     ExtractTemporaryFile('pim-server.exe');
     Extracted := True;
@@ -169,6 +180,40 @@ begin
   end;
 end;
 
+// Задание без триггеров и подстановок параметров. Службе PIMServer
+// разрешаем только чтение и запуск. Код проверяет подпись до выполнения EXE.
+procedure CurStepChanged(Step: TSetupStep);
+var
+  Scheduler, Folder, Definition, Action, Registered, NoPassword: Variant;
+  Access: String;
+begin
+  if Step <> ssPostInstall then exit;
+  try
+    Scheduler := CreateOleObject('Schedule.Service');
+    Scheduler.Connect();
+    Folder := Scheduler.GetFolder('\');
+    Definition := Scheduler.NewTask(0);
+    Definition.RegistrationInfo.Description := 'Установка подписанного обновления по запросу панели PIM Server';
+    Definition.Principal.UserId := 'SYSTEM';
+    Definition.Principal.LogonType := 5;
+    Definition.Settings.AllowDemandStart := True;
+    Definition.Settings.DisallowStartIfOnBatteries := False;
+    Definition.Settings.StopIfGoingOnBatteries := False;
+    Definition.Settings.ExecutionTimeLimit := 'PT15M';
+    Definition.Settings.MultipleInstances := 2;
+    Action := Definition.Actions.Create(0);
+    Action.Path := ExpandConstant('{commoncf64}\PIM Server Update\runner-{#Version}.exe');
+    Action.WorkingDirectory := ExpandConstant('{commoncf64}\PIM Server Update');
+    Action.Arguments := 'apply-update "' + ExpandConstant('{app}\state') + '"';
+    Access := 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;S-1-5-80-3573851019-1529170799-3366933107-3039299163-1257037879)';
+    Registered := Folder.RegisterTaskDefinition(UpdateJob, Definition, 6, 'SYSTEM', NoPassword, 5, Access);
+    Log('Зарегистрировано задание ' + Registered.Name);
+  except
+    Notice := Notice + #13#10 + 'Не удалось включить обновление через панель. Проверьте Планировщик заданий Windows.';
+    Log(GetExceptionMessage);
+  end;
+end;
+
 function InitializeUninstall(): Boolean;
 begin
   Result := (ServicePath() = '') or (CompareText(ServicePath(), ExpandConstant('{app}')) = 0);
@@ -177,7 +222,18 @@ end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 var Code: Integer;
+    Scheduler, Folder: Variant;
 begin
+  if Step = usUninstall then begin
+    try
+      Scheduler := CreateOleObject('Schedule.Service');
+      Scheduler.Connect();
+      Folder := Scheduler.GetFolder('\');
+      Folder.DeleteTask(UpdateJob, 0);
+    except
+      Log(GetExceptionMessage);
+    end;
+  end;
   if (Step = usUninstall) and (ServicePath() <> '') then
     if not Exec(ExpandConstant('{app}\pim-control.exe'), 'setup-remove', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
       RaiseException('Не удалось остановить и удалить службу PIMServer.');
