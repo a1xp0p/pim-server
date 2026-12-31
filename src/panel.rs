@@ -45,7 +45,7 @@ impl Server {
             Request::Member { .. } | Request::Invite { .. } | Request::Decide { .. } => {
                 "Участники чата"
             }
-            Request::History { .. } => "",
+            Request::Call { .. } | Request::History { .. } => "",
             Request::Group { .. } => "Создание группы",
             Request::Send { .. } => "Отправка сообщения",
             Request::Read { .. } | Request::Sync { .. } | Request::ChatFile { .. } => "",

@@ -18,8 +18,10 @@ use std::{
 };
 use uuid::Uuid;
 mod access;
+mod calls;
 mod chat_files;
 mod config;
+mod media;
 mod membership;
 mod panel;
 #[cfg(windows)]
@@ -77,6 +79,7 @@ struct Data {
     messages: Vec<Message>,
 }
 struct Server {
+    calls: calls::Calls,
     tasks: Map<Uuid, tasks::Record>,
     file: PathBuf,
     data: Data,
@@ -103,6 +106,9 @@ const DISK: Error = (
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Request {
+    Call {
+        command: calls::Command,
+    },
     Login {
         user: String,
         password: String,
@@ -190,6 +196,7 @@ impl Server {
             }
         }
         let server = Self {
+            calls: Default::default(),
             tasks: tasks::load(&dir)?,
             file,
             data,
@@ -350,9 +357,14 @@ impl Server {
         }
         let key = token.ok_or(AUTH)?;
         let (user, _) = self.sessions.get(&key).ok_or(AUTH)?.clone();
+        // Не показываем приглашение даже при синхронизации сразу после исключения из чата.
+        if matches!(req, Request::Sync { .. }) {
+            self.sweep();
+        }
         let d = &self.data;
         let actor = d.users[&user].id;
         match req {
+            Request::Call { command } => return self.call_control(key, user, command),
             Request::Task { id, edit } => return self.task(&user, actor, id, edit),
             Request::Upload { id, bytes } => return self.upload(actor, id, bytes),
             Request::Download { id, file } => return self.download(actor, id, file),
@@ -402,7 +414,7 @@ impl Server {
                     .map(|(id, r)| (id, r.revision()))
                     .collect();
                 return Ok(
-                    json!({"online":self.online_users(now()),"membership":true,"invitations":d.invitations.iter().filter(|(_,v)|v.peer==user && v.accepted.is_none()).collect::<Map<_,_>>(),"accounts":accounts,"tasks":tasks,"users":d.users.keys().collect::<Vec<_>>(),"groups":groups,"messages":rows,"cursor":cursor,"more":cursor<d.messages.len(),"read":d.users[&user].read}),
+                    json!({"calls":self.calls.list(&user,key),"online":self.online_users(now()),"membership":true,"invitations":d.invitations.iter().filter(|(_,v)|v.peer==user && v.accepted.is_none()).collect::<Map<_,_>>(),"accounts":accounts,"tasks":tasks,"users":d.users.keys().collect::<Vec<_>>(),"groups":groups,"messages":rows,"cursor":cursor,"more":cursor<d.messages.len(),"read":d.users[&user].read}),
                 );
             }
             Request::Group {
@@ -536,10 +548,14 @@ struct Envelope {
 async fn api(
     State(s): State<Shared>,
     peer: Option<axum::Extension<std::net::SocketAddr>>,
-    Json(e): Json<Envelope>,
+    local: Option<axum::Extension<calls::Local>>,
+    Json(mut e): Json<Envelope>,
 ) -> Result<Json<Value>, Error> {
     tokio::task::spawn_blocking(move || {
         let mut server = s.lock().map_err(|_| DISK)?;
+        if let Request::Call { command } = &mut e.request {
+            command.local = local.and_then(|l| l.0.0);
+        }
         let ip = peer.map(|v| v.0.ip().to_string()).unwrap_or_default();
         server.from_peer(ip, e.token, e.request).map(Json)
     })
@@ -949,3 +965,8 @@ mod tests {
         assert_eq!(fs::read_to_string(path).unwrap(), "{");
     }
 }
+
+#[cfg(test)]
+mod call_tests;
+#[cfg(test)]
+mod test_link;

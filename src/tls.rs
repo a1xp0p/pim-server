@@ -356,6 +356,10 @@ pub async fn listen(
     monitor: Option<Shared>,
 ) -> io::Result<()> {
     let mut acceptor = config.as_ref().map(Config::acceptor).transpose()?;
+    let _media = monitor
+        .as_ref()
+        .filter(|_| !admin)
+        .map(|s| crate::calls::start(s, listener.local_addr().ok()));
     let mut tasks = tokio::task::JoinSet::new();
     let mut check = tokio::time::interval(Duration::from_secs(3600));
     let (end, _) = tokio::sync::watch::channel(false);
@@ -386,7 +390,8 @@ pub async fn listen(
                 };
                 let tls = acceptor.clone();
                 let monitor = monitor.clone();
-                let service = TowerToHyperService::new(app.clone().layer(axum::Extension(addr)));
+                let local=crate::calls::Local(socket.local_addr().ok());
+                let service = TowerToHyperService::new(app.clone().layer(axum::Extension(addr)).layer(axum::Extension(local)));
                 let mut done = end.subscribe();
                 tasks.spawn(async move {
                     let stream: Box<dyn Wire> = if let Some(tls) = tls {
