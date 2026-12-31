@@ -136,6 +136,28 @@ async fn browser_lab() {
     };
     let count = number("PIM_COUNT", 3).clamp(3, 6);
     let page = page.replace("/*ports*/", &format!("ports={ports:?};count={count};"));
+    // Для Алисы имитируем недоступную LAN и проброс второго порта.
+    // Остальные участники видят оба кандидата и могут идти напрямую.
+    let page = if number("PIM_TEST_NAT", 0) == 1 {
+        let proxy = crate::test_link::link(addr, 100000, 0, 0);
+        state.lock().unwrap().calls.external =
+            webrtc::Endpoint::parse(&format!("203.0.113.8:{proxy}")).unwrap();
+        page.replace(
+            "return reply",
+            r#"
+          if(reply.sdp){
+            if(!reply.sdp.includes('203.0.113.8 PROXY typ host'))throw Error('missing WAN');
+            if(user==='alice')reply.sdp=reply.sdp.split('\r\n')
+              .filter(line=>!line.startsWith('a=candidate:')||line.includes('203.0.113.8 PROXY '))
+              .join('\r\n').replaceAll('203.0.113.8 PROXY ','127.0.0.1 PROXY ');
+          }
+          return reply"#
+                .replace("PROXY", &proxy.to_string())
+                .as_str(),
+        )
+    } else {
+        page
+    };
     let (tx, rx) = tokio::sync::oneshot::channel();
     let tx = Arc::new(Mutex::new(Some(tx)));
     let app = client_api(state.clone())

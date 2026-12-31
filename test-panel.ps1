@@ -38,6 +38,10 @@ try {
     if (!$status.running -or $status.panel -ne '127.0.0.1:48884') {throw 'Адрес панели или состояние сервера'}
     $page=(Invoke-WebRequest $address -NoProxy).Content
     if (!$page.Contains('Перезапустить') -or $page.Contains($headers['X-Pim-Admin'])) {throw 'Страница управления'}
+    # Смена адреса не перезапускает рабочий процесс и не требует выпуска сертификата.
+    Invoke-PanelCheck @{op='webrtc';address='127.0.0.1'} 400
+    $rtc=Invoke-PanelCheck @{op='webrtc';address='203.0.113.8:40000'}
+    if (!$rtc.running -or $rtc.webrtc -ne '203.0.113.8:40000') {throw 'Настройка WebRTC'}
     $unauthorized=Invoke-WebRequest "$address/admin" -NoProxy -Method Post -ContentType 'application/json' -Body '{"op":"stop"}' -SkipHttpErrorCheck
     if ($unauthorized.StatusCode -ne 403) {throw 'Проверка ключа'}
     foreach ($op in 'checkupdate','update') {
@@ -62,6 +66,8 @@ try {
     Invoke-ClientCheck @{op='sync';after=0;token=$second.token} 401
     Invoke-ClientCheck @{op='login';user='demo';password='test-2'} 401
     $status=Invoke-PanelCheck @{op='restart'}
+    if ($status.webrtc -ne '203.0.113.8:40000') {throw 'WebRTC после перезапуска'}
+    if ((Invoke-PanelCheck @{op='webrtc';address=''}).webrtc) {throw 'Сброс WebRTC'}
     if (!$status.running -or $status.blocked -notcontains 'demo') {throw 'Блокировка после перезапуска'}
     Invoke-ClientCheck @{op='login';user='demo';password='test-2'} 401
     $null=Invoke-PanelCheck @{op='block';user='demo';blocked=$false}

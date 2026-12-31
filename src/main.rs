@@ -32,6 +32,7 @@ mod tasks;
 mod tls;
 #[cfg(windows)]
 mod updates;
+mod webrtc;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Account {
@@ -578,10 +579,14 @@ async fn serve(listener: tokio::net::TcpListener, server: Shared) -> io::Result<
     println!("PIM {} · {}", env!("CARGO_PKG_VERSION"), addr);
     let (_tx, rx) = tokio::sync::oneshot::channel();
     let dir = config::location()?;
-    let secure = tls::startup(
-        dir.parent()
-            .ok_or_else(|| io::Error::other("Нет каталога настроек"))?,
-    )?;
+    let state = dir
+        .parent()
+        .ok_or_else(|| io::Error::other("Нет каталога настроек"))?;
+    server.lock().unwrap().calls.external = webrtc::load(state).unwrap_or_else(|_| {
+        eprintln!("Проверьте webrtc.txt. Звонки доступны только по локальному адресу");
+        None
+    });
+    let secure = tls::startup(state)?;
     tls::listen(
         listener,
         client_api(server.clone()),

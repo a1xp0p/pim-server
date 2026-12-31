@@ -24,6 +24,7 @@ pub struct Command {
 }
 #[derive(Default)]
 pub struct Calls {
+    pub external: Option<crate::webrtc::Endpoint>,
     rooms: Map<Uuid, Room>,
     pub(super) tx: Option<std::sync::mpsc::SyncSender<media::Peer>>,
 }
@@ -303,6 +304,7 @@ impl Server {
                     m.slot,
                     if r.to.starts_with('@') { LIMIT } else { 2 },
                     c.local.ok_or(BAD)?,
+                    self.calls.external,
                     &offer,
                     Arc::downgrade(&lease),
                 )

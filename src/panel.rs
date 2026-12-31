@@ -102,6 +102,11 @@ impl Server {
         let missing = (StatusCode::NOT_FOUND, "Пользователь не найден");
         match cmd {
             Command::Status => {}
+            Command::Webrtc { address } => {
+                // Уже установленные соединения продолжают работать со своим SDP.
+                self.calls.external =
+                    webrtc::Endpoint::parse(&address).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            }
             Command::Revoke { id } => {
                 let token = self
                     .monitor
@@ -178,6 +183,9 @@ enum Command {
     Revoke {
         id: Uuid,
     },
+    Webrtc {
+        address: String,
+    },
     Tls {
         input: tls::Input,
     },
@@ -249,6 +257,10 @@ pub(super) async fn worker(addr: &str, dir: &str) -> io::Result<()> {
     let Some((listener, server)) = startup.connect().await else {
         return send_line(&mut io::stdout(), &json!({"error":startup.problem}));
     };
+    if let Some(path) = std::env::var_os("PIM_TLS_STATE") {
+        server.lock().unwrap().calls.external =
+            webrtc::load(std::path::Path::new(&path)).unwrap_or_default();
+    }
     let since = now();
     server.lock().unwrap().monitor.event("Сервер запущен", "");
     let (end, done) = tokio::sync::oneshot::channel::<()>();
@@ -457,6 +469,25 @@ impl Controller {
         #[cfg(windows)]
         let mut moved = None;
         let cmd = match cmd {
+            Command::Webrtc { address } => {
+                let dir = self.startup.state_dir().ok_or_else(|| failure(DISK))?;
+                let endpoint = webrtc::Endpoint::parse(&address)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_owned()))?;
+                if let Some(e) = endpoint
+                    && e.ipv4() != self.startup.current.ip.is_ipv4()
+                {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "Версии IP внешнего адреса и слушателя должны совпадать".into(),
+                    ));
+                }
+                webrtc::save(dir, endpoint).map_err(|_| failure(DISK))?;
+                if self.worker.is_some() {
+                    Command::Webrtc { address }
+                } else {
+                    Command::Status
+                }
+            }
             Command::Tls { input } => {
                 let dir = self.startup.state_dir().ok_or_else(|| failure(DISK))?;
                 return tls::configure(dir, input, self.startup.current.port)
@@ -528,6 +559,15 @@ impl Controller {
             return Err((StatusCode::SERVICE_UNAVAILABLE, "Сервер остановлен".into()));
         }
         if let Some(dir) = self.startup.state_dir() {
+            match webrtc::load(dir) {
+                Ok(endpoint) => {
+                    reply["webrtc"] =
+                        json!(endpoint.map(webrtc::Endpoint::text).unwrap_or_default())
+                }
+                Err(_) => {
+                    reply["webrtcError"] = json!("Проверьте webrtc.txt или сохраните адрес заново")
+                }
+            }
             reply["tls"] = match tls::status(dir) {
                 Ok(Some(c)) => c,
                 Ok(None) => Value::Null,

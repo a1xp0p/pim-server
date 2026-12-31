@@ -175,6 +175,14 @@ label{display:block;margin:16px 0 6px}input{display:block;width:100%;margin-top:
 <p id="tlsMessage" role="status"></p><a id="rootPem" hidden>Скачать открытый корень PEM</a><canvas id="qrCode" hidden></canvas><a id="downloadTls" hidden>Скачать</a>
 </div></details></section>
 <section class="security"><details>
+<summary>Звонки и конференции <span id="rtcBadge" class="counter"></span></summary>
+<form class="tlsBody" id="rtcForm">
+<label>Внешний адрес WebRTC<input id="rtcAddress" maxlength="64" autocomplete="off" placeholder="203.0.113.8 или 203.0.113.8:8941"></label>
+<small>Пробросьте UDP на порт клиентского API. Если внешний порт совпадает с ним, достаточно IP. Локальный адрес остаётся доступен. Для работы только в локальной сети очистите поле.</small>
+<div class="tlsActions"><button class="primary" type="submit">Сохранить</button><button type="button" id="rtcClear">Очистить поле</button></div>
+<p id="rtcStatus" role="status"></p>
+</form></details></section>
+<section class="security"><details>
 <summary id="sessionTitle"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="15" height="12" rx="2"/><path d="M9 16v4M5 20h8"/><rect x="15" y="10" width="7" height="11" rx="1.5" fill="#e7f5f0"/><path d="M18 18h1"/></svg>Активные сеансы <span id="sessionCount" class="counter">0</span></summary>
 <div class="sessions">
 <table aria-labelledby="sessionTitle" id="sessionTable" hidden>
@@ -299,7 +307,25 @@ function drawSessions(clients){
  }
  for(const row of previous.values())row.remove()
 }
+// Опрос панели не должен сбрасывать ввод администратора.
+let rtcEdited=false;
+el('rtcAddress').oninput=()=>{rtcEdited=true;el('rtcStatus').textContent=''};
+el('rtcClear').onclick=()=>{el('rtcAddress').value='';el('rtcAddress').oninput();el('rtcAddress').focus()};
+el('rtcForm').onsubmit=async e=>{
+ e.preventDefault();if(busy)return;
+ busy=true;revision++;e.target.inert=true;
+ try{
+  const result=await request({op:'webrtc',address:el('rtcAddress').value.trim()});
+  rtcEdited=false;draw(result);
+  el('rtcStatus').textContent=result.webrtcError||'Сохранено. Адрес применяется при новом подключении к звонку.'
+ }catch(err){el('rtcStatus').textContent=err.message}
+ finally{busy=false;e.target.inert=false}
+};
 function drawSecurity(s){
+ if(!rtcEdited)el('rtcAddress').value=s.webrtc||'';
+ el('rtcBadge').textContent=s.webrtcError?'Ошибка':s.webrtc||'Локальная сеть';
+ el('rtcBadge').className='counter'+(s.webrtcError?' warn':s.webrtc?' ready':'');
+ if(s.webrtcError)el('rtcStatus').textContent=s.webrtcError;
  const t=s.tls,badge=el('tlsBadge'),state=el('tlsState');
  const expired=t?.expires&&t.expires*1000<=Date.now();
  badge.textContent=t?.error?'Ошибка':!t?'Не настроен':expired?'Срок истёк':'Настроен';
@@ -616,7 +642,7 @@ pick.onsubmit=e=>{
   }finally{busy=false;pick.inert=false;el('progress').hidden=true;refresh()}
  })
 };
-for(const editor of [form,config,pick,el('unlock'),el('decision')])editor.onkeydown=e=>{
+for(const editor of [form,config,pick,el('rtcForm'),el('unlock'),el('decision')])editor.onkeydown=e=>{
  if(e.key!=='Enter'||e.isComposing)return;
  e.preventDefault();
  if(e.ctrlKey){editor.requestSubmit();return}

@@ -35,6 +35,7 @@ impl Peer {
         slot: usize,
         slots: usize,
         local: SocketAddr,
+        external: Option<crate::webrtc::Endpoint>,
         sdp: &str,
         lease: Weak<AtomicU8>,
     ) -> Option<(Self, String)> {
@@ -55,6 +56,14 @@ impl Peer {
             .enable_vp8(true)
             .build(now);
         rtc.add_local_candidate(Candidate::host(local, "udp").ok()?)?;
+        // Один и тот же сокет доступен напрямую и через статическую трансляцию.
+        // Внешний адрес не привязываем к интерфейсу и не выбираем по IP клиента:
+        // после SNAT удалённый клиент может выглядеть как локальный.
+        if let Some(public) = external.and_then(|e| e.candidate(local)) {
+            // В ICE Lite str0m принимает только host. При статическом пробросе
+            // второй адрес ведёт на тот же сокет, обратный NAT выполняет роутер.
+            rtc.add_local_candidate(Candidate::host(public, "udp").ok()?)?;
+        }
         let answer = rtc.sdp_api().accept_offer(offer).ok()?.to_sdp_string();
         Some((
             Peer {
@@ -235,6 +244,53 @@ pub fn run(socket: UdpSocket, rx: Receiver<Peer>) {
         }
         if idle {
             std::thread::sleep(Duration::from_millis(if peers.is_empty() { 15 } else { 1 }))
+        }
+    }
+}
+
+// Проверяем итоговый SDP после сериализации str0m, включая конференцию.
+#[test]
+fn public_and_lan_candidates() {
+    use std::sync::Arc;
+    use str0m::media::{Direction, MediaKind};
+    for slots in [2, LIMIT] {
+        let mut rtc = Rtc::builder().build(Instant::now());
+        let mut change = rtc.sdp_api();
+        let mut mids = Vec::new();
+        for _ in 0..slots {
+            for kind in [MediaKind::Audio, MediaKind::Video] {
+                mids.push(
+                    change
+                        .add_media(kind, Direction::SendRecv, None, None, None)
+                        .to_string(),
+                );
+            }
+        }
+        let mut offer = change.apply().unwrap().0.to_sdp_string();
+        for (i, key) in mids.iter().enumerate() {
+            offer = offer.replace(key, &i.to_string());
+        }
+        let lease = Arc::new(AtomicU8::new(2));
+        for (external, expected) in [
+            ("", None),
+            ("203.0.113.8", Some(8941)),
+            ("203.0.113.8:40000", Some(40000)),
+        ] {
+            let (_, answer) = Peer::new(
+                Uuid::new_v4(),
+                0,
+                slots,
+                "192.168.1.5:8941".parse().unwrap(),
+                crate::webrtc::Endpoint::parse(external).unwrap(),
+                &offer,
+                Arc::downgrade(&lease),
+            )
+            .unwrap_or_else(|| panic!("slots {slots} external {external} {mids:?}"));
+            assert!(answer.contains("192.168.1.5 8941 typ host"));
+            assert_eq!(answer.contains("203.0.113.8 "), expected.is_some());
+            if let Some(port) = expected {
+                assert!(answer.contains(&format!("203.0.113.8 {port} typ host")));
+            }
         }
     }
 }
