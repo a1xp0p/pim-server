@@ -32,6 +32,19 @@ fn report(state: u32, code: u32) {
         SetServiceStatus(handle, &status);
     }
 }
+// В общедоступном файле только фактический адрес, версия и признак запуска.
+// Ключ из state не попадает ни в ярлык, ни в аргументы браузера.
+pub(super) fn publish_address(addr: std::net::SocketAddr, running: bool) {
+    if !HANDLE.load(Ordering::Acquire).is_null()
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let _ = fs::write(
+            exe.with_file_name("panel.addr"),
+            format!("{} {addr} {running}", env!("CARGO_PKG_VERSION")),
+        );
+    }
+}
+
 pub(super) fn ready() {
     report(SERVICE_RUNNING, 0)
 }

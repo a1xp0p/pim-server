@@ -23,7 +23,7 @@ fn error(e: io::Error) -> Error {
 
 // Не передаём icacls шаблоны, пути устройств, сетевые диски, потоки NTFS
 // или пути с неоднозначным представлением в Win32.
-fn local(path: &Path) -> Result<(), Error> {
+pub(crate) fn local(path: &Path) -> Result<(), Error> {
     let raw = path.to_str().ok_or(INVALID)?;
     let bytes = raw.as_bytes();
     if bytes.len() < 4
@@ -58,7 +58,7 @@ fn local(path: &Path) -> Result<(), Error> {
 
 // Сначала проверяем весь состав. Наследуемое разрешение нельзя назначать
 // общему каталогу, содержащему программы или чужие документы.
-fn inventory(root: &Path) -> Result<Vec<(PathBuf, bool)>, Error> {
+pub(crate) fn inventory(root: &Path) -> Result<Vec<(PathBuf, bool)>, Error> {
     let mut list = vec![(root.to_owned(), true)];
     let mut pos = 0;
     while pos < list.len() {
@@ -111,7 +111,7 @@ fn inventory(root: &Path) -> Result<Vec<(PathBuf, bool)>, Error> {
     Ok(list)
 }
 
-fn grant(path: &Path, dir: bool, account: &str) -> Result<(), Error> {
+pub(crate) fn grant(path: &Path, dir: bool, account: &str) -> Result<(), Error> {
     let mut buf = [0u16; 512];
     // Используем системную программу по абсолютному пути, без cmd и PATH.
     let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;

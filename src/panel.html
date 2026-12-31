@@ -90,8 +90,8 @@ label{display:block;margin:16px 0 6px}input{display:block;width:100%;margin-top:
 <div id="approve" hidden>
 <button type="button" id="grant">Подтвердить доступ на этом сервере</button>
 <small>Откройте ссылку на компьютере сервера, проверьте путь в окне Windows и подтвердите доступ. Затем снова нажмите «Сохранить». Запрос действует 5 минут.</small>
-<small>Если браузер на другом компьютере или кнопка не работает, выполните на сервере в PowerShell</small>
-<code style="display:block;overflow-wrap:anywhere;user-select:all">&amp; "$env:ProgramFiles\PIM Server\pim-control.exe" request-folder</code>
+<small>Если браузер на другом компьютере или кнопка не работает, на сервере нажмите Win+R и введите</small>
+<code style="display:block;overflow-wrap:anywhere;user-select:all">pim-server-folder:confirm</code>
 </div>
 <div class="row"><button id="dismiss" type="button">Отмена</button><button class="primary">Сохранить</button></div>
 </form></dialog>

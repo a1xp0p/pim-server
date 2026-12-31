@@ -471,7 +471,7 @@ async fn page() -> impl axum::response::IntoResponse {
         Html(include_str!("panel.html")),
     )
 }
-fn launch(url: &str) {
+pub(super) fn launch(url: &str) {
     #[cfg(windows)]
     {
         let wide: Vec<_> = url.encode_utf16().chain([0]).collect();
@@ -616,6 +616,12 @@ pub(super) async fn start(startup: config::Startup, key: Uuid, gui: bool) -> io:
     }
     #[cfg(windows)]
     if !gui {
+        // Служба сообщает установщику готовность только после запуска рабочего процесса
+        // либо перехода в режим восстановления панели.
+        crate::service::publish_address(
+            panel_addr,
+            control.lock().is_ok_and(|c| c.worker.is_some()),
+        );
         crate::service::ready();
     }
     loop {
@@ -639,6 +645,10 @@ pub(super) async fn start(startup: config::Startup, key: Uuid, gui: bool) -> io:
             Some(next)=incoming.recv()=>{
                 // Уже принятый HTTP-запрос получит ответ с новым адресом.
                 let _=shutdown.send(());
+                #[cfg(windows)]
+                if !gui && let Ok(addr) = next.local_addr() {
+                    crate::service::publish_address(addr,control.lock().is_ok_and(|c|c.worker.is_some()));
+                }
                 listener=next
             },
             result=&mut http=>return result?,

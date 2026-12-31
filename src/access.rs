@@ -39,7 +39,7 @@ fn probe(path: &Path, dir: bool) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-mod win;
+pub(super) mod win;
 #[cfg(windows)]
 pub(super) use win::helper;
 

@@ -24,6 +24,8 @@ mod membership;
 mod panel;
 #[cfg(windows)]
 mod service;
+#[cfg(windows)]
+mod setup;
 mod tasks;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -521,6 +523,20 @@ async fn serve(listener: tokio::net::TcpListener, server: Shared) -> io::Result<
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if let [cmd, root, data, report] = args.as_slice()
+        && cmd == "setup-install"
+    {
+        return setup::install(root, data, report);
+    }
+    #[cfg(windows)]
+    if args == ["setup-remove"] {
+        return setup::remove();
+    }
+    #[cfg(windows)]
+    if args == ["open-panel"] {
+        return setup::open_panel();
+    }
     #[cfg(windows)]
     if args == ["request-folder"] || args == ["approve-folder"] {
         return access::helper(args[0] == "request-folder");
