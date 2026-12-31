@@ -123,7 +123,18 @@ impl Startup {
         json!({"current":self.current,"saved":self.saved,"problem":self.problem})
     }
 
-    pub fn configure(&mut self, ip: String, port: u16, directory: String) -> Result<(), Error> {
+    #[cfg(test)]
+    fn configure(&mut self, ip: String, port: u16, directory: String) -> Result<(), Error> {
+        self.configure_panel(ip, port, directory, false)
+    }
+
+    pub fn configure_panel(
+        &mut self,
+        ip: String,
+        port: u16,
+        directory: String,
+        managed: bool,
+    ) -> Result<(), Error> {
         let ip = ip.trim().parse::<IpAddr>().map_err(|_| {
             (
                 StatusCode::BAD_REQUEST,
@@ -147,18 +158,7 @@ impl Startup {
         next.validate()?;
         // Создаём выбранную папку при явном сохранении. Переписку не копируем
         // и не заменяем, даже если в другой папке уже есть своя база.
-        fs::create_dir_all(&next.directory).map_err(|_| {
-            (
-                StatusCode::BAD_REQUEST,
-                "Не удалось открыть или создать папку данных",
-            )
-        })?;
-        tempfile::NamedTempFile::new_in(&next.directory).map_err(|_| {
-            (
-                StatusCode::BAD_REQUEST,
-                "Нет доступа на запись в папку данных",
-            )
-        })?;
+        access::prepare(&next.directory, self.file.parent().filter(|_| managed))?;
         let config_error = (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Не удалось сохранить файл настроек сервера",

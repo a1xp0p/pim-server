@@ -17,6 +17,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
+mod access;
 mod chat_files;
 mod config;
 mod membership;
@@ -520,6 +521,10 @@ async fn serve(listener: tokio::net::TcpListener, server: Shared) -> io::Result<
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args == ["request-folder"] || args == ["approve-folder"] {
+        return access::helper(args[0] == "request-folder");
+    }
     #[cfg(windows)]
     if args == ["service"] {
         return service::dispatch();

@@ -378,7 +378,7 @@ impl Controller {
                 directory,
             } => {
                 self.startup
-                    .configure(ip, port, directory)
+                    .configure_panel(ip, port, directory, self.managed)
                     .map_err(failure)?;
                 Command::Status
             }

@@ -85,7 +85,14 @@ label{display:block;margin:16px 0 6px}input{display:block;width:100%;margin-top:
 <label>Каталог данных<input name="directory" required placeholder="C:\pim-server-data" autocomplete="off"></label>
 <small>Укажите полный путь к папке с store.json. Если папки нет, сервер создаст её. В пустой папке начнётся новая база. Пользователи и переписка останутся в прежней папке.</small>
 <button type="button" id="useCurrent">Подставить текущие параметры</button>
+<small id="accessInfo" hidden>При сохранении служба проверит папку, задачи и файлы и при необходимости запросит право изменения. Переносите данные при остановленном сервере.</small>
 <p id="settingsError" role="alert"></p>
+<div id="approve" hidden>
+<button type="button" id="grant">Подтвердить доступ на этом сервере</button>
+<small>Откройте ссылку на компьютере сервера, проверьте путь в окне Windows и подтвердите доступ. Затем снова нажмите «Сохранить». Запрос действует 5 минут.</small>
+<small>Если браузер на другом компьютере или кнопка не работает, выполните на сервере в PowerShell</small>
+<code style="display:block;overflow-wrap:anywhere;user-select:all">&amp; "$env:ProgramFiles\PIM Server\pim-control.exe" request-folder</code>
+</div>
 <div class="row"><button id="dismiss" type="button">Отмена</button><button class="primary">Сохранить</button></div>
 </form></dialog>
 <script>
@@ -131,7 +138,7 @@ function drawLog(){
 }
 el('filter').onchange=drawLog;
 function draw(s){
- startup=s.startup;
+ startup=s.startup;el('accessInfo').hidden=!s.managed;
  const {current,saved,problem}=startup;
  el('configure').disabled=false;
  el('state').className=s.running?'':'off';el('state').textContent=s.running?'Работает':'Остановлен';
@@ -161,7 +168,7 @@ function draw(s){
 async function request(data){
  const r=await fetch('/admin',{method:'POST',headers:{'Content-Type':'application/json','X-PIM-Admin':key||''},body:JSON.stringify(data),signal:AbortSignal.timeout(30000)});
  if(r.status===403&&!el('access').open)lock();
- if(!r.ok)throw Error(await r.text());
+ if(!r.ok)throw Object.assign(Error(await r.text()),{status:r.status});
  return r.json()
 }
 async function refresh(){
@@ -213,22 +220,27 @@ const config=el('config'),settings=el('settings');
 function fill(values){
  for(const name of ['ip','port','directory'])config.elements[name].value=values[name]
 }
+// Путь не передаётся обработчику ссылки. Его проверяет локальная служба.
+el('grant').onclick=()=>{location.href='pim-server-folder:confirm'};
+config.oninput=()=>{el('approve').hidden=true;el('settingsError').textContent=''};
 el('configure').onclick=()=>{
+ el('approve').hidden=true;
  fill(startup.saved||startup.current);el('settingsError').textContent='';
  el('notice').textContent='';settings.showModal()
 };
-el('useCurrent').onclick=()=>fill(startup.current);
+el('useCurrent').onclick=()=>{config.oninput();fill(startup.current)};
 el('dismiss').onclick=()=>settings.close();
 settings.oncancel=e=>{if(config.inert)e.preventDefault()};
 config.onsubmit=async e=>{
  e.preventDefault();if(config.inert)return;
  const {ip,port,directory}=config.elements;
+ el('approve').hidden=true;el('settingsError').textContent='Проверяем доступ к данным…';
  config.inert=true;
  try{
   const result=await request({op:'configure',ip:ip.value.trim(),port:port.valueAsNumber,directory:directory.value.trim()});
   revision++;draw(result);settings.close();
-  notice('Сохранено. Нажмите «Перезапустить» или «Запустить». При смене IP изменится адрес панели.')
- }catch(err){el('settingsError').textContent=err.message}
+  notice('Доступ проверен. Сохранено. Нажмите «Перезапустить» или «Запустить». При смене IP изменится адрес панели.')
+ }catch(err){el('settingsError').textContent=err.message;el('approve').hidden=err.status!==428}
  finally{config.inert=false}
 };
 for(const editor of [form,config,el('unlock'),el('decision')])editor.onkeydown=e=>{

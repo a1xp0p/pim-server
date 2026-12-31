@@ -1,11 +1,12 @@
 ﻿#Requires -Version 5.1
 #Requires -RunAsAdministrator
-# Первичная установка. Для обновления уже установленного сервера замените только pim-server.exe.
+# Первичная установка или обновление обеих программ остановленной службы.
 [CmdletBinding()]
 param(
     [string]$Ip,
     [ValidateRange(1,65535)][int]$Port,
-    [string]$Directory
+    [string]$Directory,
+    [switch]$Update
 )
 $ErrorActionPreference = 'Stop'
 $serviceName = 'PIMServer'
@@ -15,7 +16,31 @@ $worker = Join-Path $root 'pim-server.exe'
 $manager = Join-Path $root 'pim-control.exe'
 $source = Join-Path $PSScriptRoot 'pim-server.exe'
 if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw 'Поместите скрипт рядом с pim-server.exe.' }
-if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { throw 'Служба уже установлена. Для обновления замените только pim-server.exe.' }
+# Аргументы из URI не подставляем. Помощник читает запрос из закрытого state.
+function Register-PimFolderAccess {
+    $key = 'HKLM:\SOFTWARE\Classes\pim-server-folder'
+    New-Item -Path $key -Force -Value 'URL:PIM Server folder' | Out-Null
+    New-ItemProperty -Path $key -Name 'URL Protocol' -Value '' -Force | Out-Null
+    New-Item -Path "$key\shell\open\command" -Force -Value ('"'+$manager+'" request-folder') | Out-Null
+}
+$service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+if ($Update) {
+    if (!$service -or $service.Status -ne 'Stopped') { throw 'Перед обновлением остановите службу PIMServer и сохраните резервную копию данных.' }
+    if ($Ip -or $Port -or $Directory) { throw 'Меняйте параметры в панели после обновления.' }
+    $image = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\PIMServer').ImagePath
+    if ($image -ne ('"'+$manager+'" service')) { throw 'Нестандартное расположение службы. Проверьте путь к программе.' }
+    foreach ($path in @($root,$worker,$manager)) {
+        if ((Get-Item -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Нельзя обновлять через ссылку $path" }
+    }
+    foreach ($path in @($manager,$worker)) {
+        Copy-Item -LiteralPath $source -Destination $path -Force
+        if ((Get-FileHash -LiteralPath $path).Hash -ne (Get-FileHash -LiteralPath $source).Hash) { throw "Не удалось проверить $path" }
+    }
+    Register-PimFolderAccess
+    Write-Output 'Обе программы обновлены. Для запуска выполните Start-Service PIMServer.'
+    return
+}
+if ($service) { throw 'Служба уже установлена. Для обновления остановите её и используйте -Update.' }
 if (Test-Path -LiteralPath $root) { throw "Каталог $root занят. Установщик не заменяет существующие файлы." }
 $previous = Join-Path $env:LOCALAPPDATA 'PIM Server\settings.json'
 if (Test-Path -LiteralPath $previous) {
@@ -82,8 +107,9 @@ Set-PimDirectoryAccess $state @('/grant','NT SERVICE\PIMServer:(OI)(CI)M')
 if ($Directory -ne (Join-Path $state 'data')) {
     Set-PimDirectoryAccess $Directory @('/grant','NT SERVICE\PIMServer:(OI)(CI)M')
 }
+Register-PimFolderAccess
 Start-Service -Name $serviceName
 Write-Output "Служба PIMServer установлена. Адрес панели http://$([Net.IPEndPoint]::new($ipAddress,48884))/"
 Write-Output "Ключ администратора хранится в $state\admin.key"
 Write-Output "Данные сервера в $Directory"
-Write-Output "При обновлении замените $worker"
+Write-Output 'Для обновления остановите службу, сделайте резервную копию и запустите новый установщик с -Update.'

@@ -64,10 +64,18 @@ try {
     if (!(Invoke-PanelCheck @{op='start'}).running) {throw 'Повторный запуск'}
     $null=Invoke-ClientCheck @{op='login';user='demo';password='test-2'}
     Invoke-PanelCheck @{op='configure';ip='127.0.0.1';port=48884;directory=$dir} 400
-    $null=Invoke-PanelCheck @{op='configure';ip='127.0.0.2';port=$port;directory=$dir}
+    # Чужая папка не должна получить права или заменить рабочий путь.
+    $before=(Get-FileHash (Join-Path $state 'settings.json')).Hash
+    Invoke-PanelCheck @{op='configure';ip='127.0.0.1';port=$port;directory=$root} 400
+    if ((Get-FileHash (Join-Path $state 'settings.json')).Hash -ne $before) {throw 'Настройки изменились при отказе'}
+    $null=Invoke-PanelCheck @{op='stop'}
+    $copy=Join-Path $root 'Новые данные'
+    Copy-Item -LiteralPath $dir -Destination $copy -Recurse
+    $null=Invoke-PanelCheck @{op='configure';ip='127.0.0.2';port=$port;directory=$copy}
     $status=Invoke-PanelCheck @{op='restart'}
     $address='http://127.0.0.2:48884'
     if ($status.panel -ne '127.0.0.2:48884' -or !(Invoke-PanelCheck @{op='status'}).running) {throw 'Смена IP'}
+    if ($status.startup.current.directory -ne $copy -or !(Test-Path (Join-Path $copy 'store.json'))) {throw 'Смена папки данных'}
     Write-Output "Проверка PIM Server $($status.version) успешно пройдена. Панель, доступ, смена IP, перезапуск, обновление EXE."
 } finally {
     if (!$process.HasExited) {
