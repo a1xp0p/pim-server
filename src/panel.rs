@@ -1,4 +1,4 @@
-//! Панель привязана к IP сервера и переживает остановку рабочего процесса.
+//! Локальная панель переживает остановку рабочего процесса. Удалённая доступна только по TLS.
 //! На клиентском порту нет ни страницы панели, ни команд администратора.
 use super::*;
 use axum::{http::HeaderMap, response::Html, routing::get};
@@ -10,13 +10,16 @@ pub(super) const PORT: u16 = 48884;
 
 #[derive(Default)]
 pub(super) struct Monitor {
-    events: VecDeque<Value>,
+    pub(super) events: VecDeque<Value>,
+    pub(super) clients: Map<Uuid, (Uuid, String)>,
+    pub(super) revoked: Map<Uuid, u64>,
+    pub(super) failures: Map<String, (u64, u32)>,
     pub(super) seen: Map<Uuid, u64>,
 }
 impl Monitor {
     // В журнал попадают только названия операций и проверенные логины.
     // Не сохраняем тела запросов, тексты сообщений, пароли и ключи.
-    fn event(&mut self, kind: &str, user: &str) {
+    pub(super) fn event(&mut self, kind: &str, user: &str) {
         if self.events.len() == 250 {
             self.events.pop_back();
         }
@@ -99,6 +102,20 @@ impl Server {
         let missing = (StatusCode::NOT_FOUND, "Пользователь не найден");
         match cmd {
             Command::Status => {}
+            Command::Revoke { id } => {
+                let token = self
+                    .monitor
+                    .clients
+                    .iter()
+                    .find(|(_, v)| v.0 == id)
+                    .map(|(k, _)| *k)
+                    .ok_or(missing)?;
+                let (user, until) = self.sessions.remove(&token).ok_or(missing)?;
+                self.monitor.revoked.insert(token, until);
+                self.monitor.clients.remove(&token);
+                self.monitor.seen.remove(&token);
+                self.monitor.event("Сеанс отозван", &user);
+            }
             Command::Create { user, password } => self.create_user(user, password)?,
             Command::Password { user, password } => {
                 if !self.data.users.contains_key(&user) {
@@ -148,13 +165,22 @@ impl Server {
         let online = self.online_users(t);
         json!({"version":env!("CARGO_PKG_VERSION"),"buildDate":env!("PIM_DATE"),"address":address,"uptime":t.saturating_sub(since),
             "users":self.data.users.keys().collect::<Vec<_>>(),"blocked":self.data.users.iter().filter(|(_,a)|a.blocked).map(|(name,_)|name).collect::<Vec<_>>(),"online":online,"messages":self.data.messages.len(),
-            "groups":self.data.groups.len(),"events":self.monitor.events})
+            "groups":self.data.groups.len(),"events":self.monitor.events,"clients":self.monitor.clients.iter().filter_map(|(token,(id,ip))|{
+             let (user,until)=self.sessions.get(token)?;
+             (*until>t).then(||json!({"id":id,"ip":ip,"user":user,"seen":self.monitor.seen.get(token)}))
+            }).collect::<Vec<_>>()})
     }
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Command {
+    Revoke {
+        id: Uuid,
+    },
+    Tls {
+        input: tls::Input,
+    },
     Status,
     #[cfg(windows)]
     CheckUpdate,
@@ -212,6 +238,14 @@ pub(super) async fn worker(addr: &str, dir: &str) -> io::Result<()> {
             .map_err(|_| io::Error::other("Проверьте адрес"))?,
         dir.into(),
     );
+    let legacy = startup.current.port;
+    let secure = match std::env::var_os("PIM_TLS_STATE") {
+        Some(path) => tls::startup(std::path::Path::new(&path))?,
+        None => None,
+    };
+    if let Some(c) = &secure {
+        startup.current.port = c.port;
+    }
     let Some((listener, server)) = startup.connect().await else {
         return send_line(&mut io::stdout(), &json!({"error":startup.problem}));
     };
@@ -219,16 +253,32 @@ pub(super) async fn worker(addr: &str, dir: &str) -> io::Result<()> {
     server.lock().unwrap().monitor.event("Сервер запущен", "");
     let (end, done) = tokio::sync::oneshot::channel::<()>();
     let app = client_api(server.clone());
-    let api = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = done.await;
-            })
-            .await
-    });
+    let mut extra = None;
+    let https = secure.is_some();
+    if secure.as_ref().is_some_and(|c| c.http) {
+        let plain = tokio::net::TcpListener::bind((startup.current.ip, legacy)).await?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        extra = Some((
+            tx,
+            tokio::spawn(tls::listen(plain, app.clone(), None, rx, false, None)),
+        ));
+    }
+    let report_port = if secure.is_some() {
+        legacy
+    } else {
+        startup.current.port
+    };
+    let api = tokio::spawn(tls::listen(
+        listener,
+        app,
+        secure,
+        done,
+        false,
+        Some(server.clone()),
+    ));
     let process = || -> io::Result<()> {
         let mut out = io::stdout().lock();
-        send_line(&mut out, &json!({"port":startup.current.port}))?;
+        send_line(&mut out, &json!({"port":report_port}))?;
         for input in io::stdin().lock().lines() {
             let cmd: Command = serde_json::from_str(&input?)?;
             let reply = {
@@ -236,7 +286,14 @@ pub(super) async fn worker(addr: &str, dir: &str) -> io::Result<()> {
                     .lock()
                     .map_err(|_| io::Error::other("Ошибка сервера"))?;
                 match s.manage(cmd) {
-                    Ok(()) => s.overview(&startup.address(), since),
+                    Ok(()) => s.overview(
+                        &format!(
+                            "{}://{}",
+                            if https { "https" } else { "http" },
+                            startup.address()
+                        ),
+                        since,
+                    ),
                     Err((code, text)) => json!({"error":text,"code":code.as_u16()}),
                 }
             };
@@ -248,6 +305,10 @@ pub(super) async fn worker(addr: &str, dir: &str) -> io::Result<()> {
     // обращениям завершиться. Runtime ожидает незаконченные записи на диск.
     let result = process();
     let _ = end.send(());
+    if let Some((tx, task)) = extra {
+        let _ = tx.send(());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+    }
     let _ = tokio::time::timeout(std::time::Duration::from_secs(8), api).await;
     result
 }
@@ -289,7 +350,7 @@ struct Controller {
     startup: config::Startup,
     executable: PathBuf,
     worker: Option<Worker>,
-    switch: tokio::sync::mpsc::UnboundedSender<TcpListener>,
+    remote_ready: bool,
     panel_addr: SocketAddr,
     managed: bool,
     closing: bool,
@@ -318,7 +379,13 @@ impl Controller {
             return Err(io::Error::other("Порт 48884 занят панелью"));
         }
         let mut command = std::process::Command::new(&self.executable);
+        let state = self
+            .startup
+            .state_dir()
+            .ok_or_else(|| io::Error::other("Нет каталога настроек"))?;
+        tls::startup(state)?;
         command
+            .env("PIM_TLS_STATE", state)
             .arg("worker")
             .arg(self.startup.address())
             .arg(dir)
@@ -366,23 +433,11 @@ impl Controller {
             .as_ref()
             .unwrap_or(&self.startup.current)
             .ip;
-        let next = if ip != self.panel_addr.ip() {
-            Some(bind(ip).map_err(|e| {
-                (
-                    StatusCode::CONFLICT,
-                    format!("Не удалось открыть панель на {ip}. {e}"),
-                )
-            })?)
-        } else {
-            None
-        };
+        TcpListener::bind((ip, 0))
+            .map_err(|_| (StatusCode::CONFLICT, format!("Адрес {ip} недоступен")))?;
         self.stop().map_err(|_| failure(DISK))?;
         self.waiting_ip = false;
         self.startup.activate();
-        if let Some(listener) = next {
-            self.switch.send(listener).map_err(|_| failure(DISK))?;
-            self.panel_addr = SocketAddr::new(ip, PORT);
-        }
         if let Err(e) = self.launch() {
             self.startup.problem = Some(e.to_string())
         }
@@ -402,6 +457,11 @@ impl Controller {
         #[cfg(windows)]
         let mut moved = None;
         let cmd = match cmd {
+            Command::Tls { input } => {
+                let dir = self.startup.state_dir().ok_or_else(|| failure(DISK))?;
+                return tls::configure(dir, input, self.startup.current.port)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()));
+            }
             #[cfg(windows)]
             Command::Browse { directory } => return folders::browse(&directory),
             #[cfg(windows)]
@@ -418,6 +478,12 @@ impl Controller {
                 port,
                 directory,
             } => {
+                if let Some(dir) = self.startup.state_dir()
+                    && let Ok(Some(c)) = tls::load(dir)
+                    && (port == c.port || port == 48885)
+                {
+                    return Err((StatusCode::BAD_REQUEST, "Этот порт занят HTTPS".into()));
+                }
                 self.startup
                     .configure_panel(ip, port, directory, self.managed)
                     .map_err(failure)?;
@@ -461,6 +527,14 @@ impl Controller {
         } else if !matches!(cmd, Command::Status) {
             return Err((StatusCode::SERVICE_UNAVAILABLE, "Сервер остановлен".into()));
         }
+        if let Some(dir) = self.startup.state_dir() {
+            reply["tls"] = match tls::status(dir) {
+                Ok(Some(c)) => c,
+                Ok(None) => Value::Null,
+                Err(_) => json!({"error":"Не удалось прочитать ключи HTTPS"}),
+            };
+        }
+        reply["remoteReady"] = json!(self.remote_ready);
         reply["startup"] = self.startup.status();
         reply["running"] = json!(self.worker.is_some());
         reply["panel"] = json!(self.panel_addr.to_string());
@@ -618,21 +692,15 @@ pub(super) async fn start(startup: config::Startup, key: Uuid, gui: bool) -> io:
             "pim-server"
         });
     }
-    let (switch, mut incoming) = tokio::sync::mpsc::unbounded_channel();
-    let mut listener = bind(startup.current.ip).or_else(|e| {
-        if e.kind() == io::ErrorKind::AddrNotAvailable {
-            bind(std::net::Ipv4Addr::LOCALHOST.into())
-        } else {
-            Err(e)
-        }
-    })?;
+    let listener = bind(std::net::Ipv4Addr::LOCALHOST.into())?;
     let panel_addr = listener.local_addr()?;
-    let waiting_ip = panel_addr.ip() != startup.current.ip;
+    let waiting_ip = TcpListener::bind((startup.current.ip, 0))
+        .is_err_and(|e| e.kind() == io::ErrorKind::AddrNotAvailable);
     let mut controller = Controller {
         startup,
         executable,
         worker: None,
-        switch,
+        remote_ready: false,
         panel_addr,
         managed: !gui,
         closing: false,
@@ -674,11 +742,72 @@ pub(super) async fn start(startup: config::Startup, key: Uuid, gui: bool) -> io:
     let app = Router::new()
         .route("/", get(page))
         .route("/admin", post(admin))
-        .layer(DefaultBodyLimit::max(16 * 1024))
+        .layer(DefaultBodyLimit::max(512 * 1024))
         .with_state(Panel {
             control: control.clone(),
             key,
         });
+    // Сетевой доступ к панели включается отдельно. При замене ключей
+    // прежний слушатель закрывается до открытия нового.
+    let remote = app.clone();
+    let ctl = control.clone();
+    tokio::spawn(async move {
+        let mut current = None;
+        let mut active: Option<tokio::task::JoinHandle<io::Result<()>>> = None;
+        let mut signal = None;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let (ip, path) = {
+                let Ok(c) = ctl.try_lock() else { continue };
+                (
+                    c.startup.current.ip,
+                    c.startup.state_dir().map(PathBuf::from),
+                )
+            };
+            let Some(path) = path else { continue };
+            let stamp = (
+                ip,
+                fs::metadata(path.join("https.dpapi"))
+                    .and_then(|v| v.modified())
+                    .ok(),
+            );
+            if current == Some(stamp) && active.as_ref().is_none_or(|t| !t.is_finished()) {
+                continue;
+            }
+            if let Some(t) = active.take() {
+                t.abort();
+                let _ = t.await;
+            }
+            if let Ok(mut c) = ctl.lock() {
+                c.remote_ready = false;
+            }
+            current = Some(stamp);
+            if let Ok(Some(c)) = tls::load(&path)
+                && c.admin
+            {
+                let Ok(l) = tokio::net::TcpListener::bind((ip, 48885)).await else {
+                    current = None;
+                    continue;
+                };
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                if c.acceptor().is_err() {
+                    continue;
+                }
+                if let Ok(mut ctl) = ctl.lock() {
+                    ctl.remote_ready = true;
+                }
+                signal.replace(tx);
+                active = Some(tokio::spawn(tls::listen(
+                    l,
+                    remote.clone(),
+                    Some(c),
+                    rx,
+                    true,
+                    None,
+                )));
+            }
+        }
+    });
     if gui {
         println!("Панель http://{panel_addr}/ · Enter — открыть в браузере, Ctrl+C — выход.");
         let state = control.clone();
@@ -714,36 +843,15 @@ pub(super) async fn start(startup: config::Startup, key: Uuid, gui: bool) -> io:
         );
         crate::service::ready();
     }
-    loop {
-        let tcp = tokio::net::TcpListener::from_std(listener)?;
-        let router = app.clone();
-        let (shutdown, done) = tokio::sync::oneshot::channel::<()>();
-        let mut http = tokio::spawn(async move {
-            axum::serve(tcp, router)
-                .with_graceful_shutdown(async {
-                    let _ = done.await;
-                })
-                .await
-        });
-        tokio::select! {
-            _=STOP.notified()=>{
-                let _=shutdown.send(());
-                let mut controller=control.lock().map_err(|_|io::Error::other("Ошибка управления"))?;
-                controller.closing=true;
-                return controller.stop()
-            },
-            Some(next)=incoming.recv()=>{
-                // Уже принятый HTTP-запрос получит ответ с новым адресом.
-                let _=shutdown.send(());
-                #[cfg(windows)]
-                if !gui && let Ok(addr) = next.local_addr() {
-                    crate::service::publish_address(addr,control.lock().is_ok_and(|c|c.worker.is_some()));
-                }
-                listener=next
-            },
-            result=&mut http=>return result?,
-        }
-    }
+    let tcp = tokio::net::TcpListener::from_std(listener)?;
+    axum::serve(tcp, app)
+        .with_graceful_shutdown(async { STOP.notified().await })
+        .await?;
+    let mut controller = control
+        .lock()
+        .map_err(|_| io::Error::other("Ошибка управления"))?;
+    controller.closing = true;
+    controller.stop()
 }
 #[cfg(test)]
 mod tests {

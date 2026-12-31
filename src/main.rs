@@ -27,6 +27,7 @@ mod service;
 #[cfg(windows)]
 mod setup;
 mod tasks;
+mod tls;
 #[cfg(windows)]
 mod updates;
 
@@ -285,6 +286,46 @@ impl Server {
             .and_then(|id| self.data.groups.get(&id))
             .is_some_and(|g| g.members.iter().any(|u| u == user))
     }
+    // В панели отображается независимый идентификатор, а не секрет сеанса.
+    fn from_peer(&mut self, ip: String, token: Option<Uuid>, req: Request) -> Result<Value, Error> {
+        let t = now();
+        self.monitor.revoked.retain(|_, until| *until > t);
+        if token.is_some_and(|k| self.monitor.revoked.contains_key(&k)) {
+            return Err((StatusCode::FORBIDDEN, "Сеанс отозван"));
+        }
+        let login = matches!(req, Request::Login { .. });
+        if login {
+            self.monitor.failures.retain(|_, (until, _)| *until > t);
+            if self.monitor.failures.get(&ip).is_some_and(|v| v.1 >= 8)
+                || self.monitor.failures.len() >= 4096
+            {
+                return Err((StatusCode::TOO_MANY_REQUESTS, "Повторите вход через минуту"));
+            }
+        }
+        let result = self.tracked(token, req);
+        self.monitor
+            .clients
+            .retain(|id, _| self.sessions.contains_key(id));
+        if login {
+            if let Ok(v) = &result {
+                if let Some(id) = v["token"].as_str().and_then(|s| s.parse().ok()) {
+                    self.monitor
+                        .clients
+                        .insert(id, (Uuid::new_v4(), ip.clone()));
+                }
+            } else {
+                self.monitor
+                    .failures
+                    .entry(ip.clone())
+                    .or_insert((t + 60, 0))
+                    .1 += 1;
+            }
+            if let Some(record) = self.monitor.events.front_mut() {
+                record["ip"] = json!(ip)
+            }
+        }
+        result
+    }
     fn handle(&mut self, token: Option<Uuid>, req: Request) -> Result<Value, Error> {
         let t = now();
         self.sessions.retain(|_, (_, until)| *until > t);
@@ -492,12 +533,15 @@ struct Envelope {
     #[serde(flatten)]
     request: Request,
 }
-async fn api(State(s): State<Shared>, Json(e): Json<Envelope>) -> Result<Json<Value>, Error> {
+async fn api(
+    State(s): State<Shared>,
+    peer: Option<axum::Extension<std::net::SocketAddr>>,
+    Json(e): Json<Envelope>,
+) -> Result<Json<Value>, Error> {
     tokio::task::spawn_blocking(move || {
-        s.lock()
-            .map_err(|_| DISK)?
-            .tracked(e.token, e.request)
-            .map(Json)
+        let mut server = s.lock().map_err(|_| DISK)?;
+        let ip = peer.map(|v| v.0.ip().to_string()).unwrap_or_default();
+        server.from_peer(ip, e.token, e.request).map(Json)
     })
     .await
     .map_err(|_| DISK)?
@@ -514,12 +558,23 @@ fn client_api(server: Shared) -> Router {
         .with_state(server)
 }
 async fn serve(listener: tokio::net::TcpListener, server: Shared) -> io::Result<()> {
-    println!(
-        "PIM {} · http://{}",
-        env!("CARGO_PKG_VERSION"),
-        listener.local_addr()?
-    );
-    axum::serve(listener, client_api(server)).await
+    let addr = listener.local_addr()?;
+    println!("PIM {} · {}", env!("CARGO_PKG_VERSION"), addr);
+    let (_tx, rx) = tokio::sync::oneshot::channel();
+    let dir = config::location()?;
+    let secure = tls::startup(
+        dir.parent()
+            .ok_or_else(|| io::Error::other("Нет каталога настроек"))?,
+    )?;
+    tls::listen(
+        listener,
+        client_api(server.clone()),
+        secure,
+        rx,
+        false,
+        Some(server),
+    )
+    .await
 }
 
 #[tokio::main]

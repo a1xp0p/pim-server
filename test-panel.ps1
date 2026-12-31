@@ -20,7 +20,7 @@ $headers=@{'X-Pim-Admin'=[guid]::NewGuid().ToString()}
 $headers['X-Pim-Admin'] | Set-Content (Join-Path $state 'admin.key') -Encoding utf8NoBOM
 $address='http://127.0.0.1:48884'
 function Invoke-PanelCheck($Body,[int]$Expected=200) {
-    $r=Invoke-WebRequest -Uri "$address/admin" -NoProxy -Method Post -Headers $headers -ContentType 'application/json' -Body ($Body|ConvertTo-Json) -SkipHttpErrorCheck -TimeoutSec 20
+    $r=Invoke-WebRequest -Uri "$address/admin" -NoProxy -Method Post -Headers $headers -ContentType 'application/json' -Body ($Body|ConvertTo-Json -Depth 6) -SkipHttpErrorCheck -TimeoutSec 20
     if ($r.StatusCode -ne $Expected) {throw "Ошибка панели $($Body.op) HTTP $($r.StatusCode)"}
     if ($Expected -eq 200) {return ($r.Content | ConvertFrom-Json)}
 }
@@ -84,8 +84,8 @@ try {
     Copy-Item -LiteralPath $dir -Destination $copy -Recurse
     $null=Invoke-PanelCheck @{op='configure';ip='127.0.0.2';port=$port;directory=$copy}
     $status=Invoke-PanelCheck @{op='restart'}
-    $address='http://127.0.0.2:48884'
-    if ($status.panel -ne '127.0.0.2:48884' -or !(Invoke-PanelCheck @{op='status'}).running) {throw 'Смена IP'}
+    $address='http://127.0.0.1:48884'
+    if ($status.panel -ne '127.0.0.1:48884' -or !(Invoke-PanelCheck @{op='status'}).running) {throw 'Смена IP'}
     if ($status.startup.current.directory -ne $copy -or !(Test-Path (Join-Path $copy 'store.json'))) {throw 'Смена папки данных'}
     # Проверяем перенос с вложением, сохранение прежней копии и отказ без перезаписи.
     $drives=Invoke-PanelCheck @{op='browse';directory=''}
@@ -127,6 +127,17 @@ try {
     if ((Get-Content "$state/settings.json" -Raw|ConvertFrom-Json).directory -ne $invalid -or !(Test-Path "$failed/store.json") -or !(Test-Path "$invalid/store.json")){throw 'Откат ошибки запуска'}
     $null=Invoke-PanelCheck @{op='configure';ip='127.0.0.2';port=$port;directory=$final}
     if (!(Invoke-PanelCheck @{op='restart'}).running){throw 'Запуск рабочей копии'}
+    # Выпуск тестового корня не затрагивает системное хранилище сертификатов.
+    $probe=[Net.Sockets.TcpListener]::new([ipaddress]::Loopback,0)
+    $probe.Start()
+    $securePort=$probe.LocalEndpoint.Port
+    $probe.Stop()
+    $inputTls=@{action='issue';port=$securePort;names='127.0.0.2';http=$false;admin=$false}
+    $tls=Invoke-PanelCheck @{op='tls';input=$inputTls}
+    $profile=Invoke-PanelCheck @{op='tls';input=@{action='profile'}}
+    if (!$profile.profile.ca -or !$profile.pixels -or $profile.profile.port -ne $securePort -or $tls.hash.Length -ne 64) {throw 'Ошибка экспорта HTTPS'}
+    $status=Invoke-PanelCheck @{op='restart'}
+    if (!$status.running -or $status.address -ne "https://127.0.0.2:$securePort") {throw 'Запуск HTTPS'}
     Write-Output 'Выбор папки, перенос, откат, вложения и повторный запуск проверены.'
     Write-Output "Проверка PIM Server $($status.version) успешно пройдена. Панель, доступ, смена IP, перезапуск, обновление EXE."
 } finally {
