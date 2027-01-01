@@ -14,6 +14,14 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    // Только стенд: закрытый порт на loopback заменяет недоступный адрес SFU.
+    #[cfg(test)]
+    pub fn lab(port: u16) -> Self {
+        Self {
+            ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            port: Some(port),
+        }
+    }
     pub fn parse(text: &str) -> Result<Option<Self>, &'static str> {
         let text = text.trim();
         if text.is_empty() {

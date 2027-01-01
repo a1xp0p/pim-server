@@ -11,6 +11,7 @@ pub fn link(server: SocketAddr, kbps: u64, loss: u64, delay: u64) -> u16 {
     socket.set_nonblocking(true).unwrap();
     std::thread::spawn(move || {
         let mut client = None;
+        let mut first_packet = None;
         let mut buf = [0; 65536];
         let mut queues = [VecDeque::new(), VecDeque::new()];
         let start = Instant::now();
@@ -38,7 +39,8 @@ pub fn link(server: SocketAddr, kbps: u64, loss: u64, delay: u64) -> u16 {
                     continue;
                 };
                 // Даём завершить ICE/DTLS, затем ограничиваем канал с учётом сетевых заголовков.
-                if start.elapsed().as_secs() < 4 {
+                let first = first_packet.get_or_insert(now);
+                if (loss == 100 && first.elapsed().as_secs() < 7) || start.elapsed().as_secs() < 4 {
                     let _ = socket.send_to(&buf[..n], to);
                     continue;
                 }

@@ -6,13 +6,11 @@ fn android_call_log() {
     s.account("alice".into(), "test".into()).unwrap();
     let token = Uuid::new_v4();
     s.sessions.insert(token, ("alice".into(), now() + 100));
-    let report = |events: Value| {
-        serde_json::from_value(json!({"op":"calllog","events":events}))
-    };
-    let valid = || report(json!([[0,"Audio",0],[345,"StunSent",3]])).unwrap();
+    let report = |events: Value| serde_json::from_value(json!({"op":"calllog","events":events}));
+    let valid = || report(json!([[0, "Audio", 0], [345, "StunSent", 3]])).unwrap();
     assert_eq!(s.handle(None, valid()), Err(AUTH));
-    assert!(report(json!([[0,"secret",1]])).is_err());
-    let large = report(json!(vec![(0,"Audio",0);65])).unwrap();
+    assert!(report(json!([[0, "secret", 1]])).is_err());
+    let large = report(json!(vec![(0, "Audio", 0); 65])).unwrap();
     assert_eq!(s.handle(Some(token), large), Err(BAD));
     assert_eq!(s.tracked(Some(token), valid()).unwrap()["received"], true);
     let entry = &s.monitor.events[0];
@@ -156,7 +154,40 @@ async fn browser_lab() {
     } else {
         vec![]
     };
-    let count = number("PIM_COUNT", 3).clamp(3, 6);
+    let count = number("PIM_COUNT", 3).clamp(2, 6);
+    let tcp = number("PIM_TURN", 0) as u16;
+    let secure = number("PIM_TURNS", 0) > 0;
+    let switch = number("PIM_SWITCH", 0) > 0;
+    let config = secure.then(|| tls::lab_config(addr.port()));
+    let _blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    if tcp > 0 {
+        let mut s = state.lock().unwrap();
+        s.calls.turn.settings = turn::Settings {
+            host: "127.0.0.1".into(),
+            tcp: if secure { 0 } else { tcp },
+            tls: if secure { tcp } else { 0 },
+            limit: 64,
+            kbps: 10000,
+        };
+        let port = if switch {
+            crate::test_link::link(addr, 10000, 100, 0)
+        } else {
+            _blackhole.local_addr().unwrap().port()
+        };
+        s.calls.external = Some(webrtc::Endpoint::lab(port));
+    }
+    // Стенд передаёт сценарий отдельно от кода клиентов.
+    let route = if secure {
+        "TURN TLS"
+    } else if tcp > 0 {
+        "TURN TCP"
+    } else {
+        ""
+    };
+    let page = page.replace(
+        "/*route*/",
+        &format!("expected={route:?};switching={switch};"),
+    );
     let page = page.replace("/*ports*/", &format!("ports={ports:?};count={count};"));
     // Для Алисы имитируем недоступную LAN и проброс второго порта.
     // Остальные участники видят оба кандидата и могут идти напрямую.
@@ -200,7 +231,7 @@ async fn browser_lab() {
     println!("LAB READY");
     let _ = tokio::time::timeout(
         std::time::Duration::from_secs(90),
-        tls::listen(l, app, None, rx, false, Some(state)),
+        tls::listen(l, app, config, rx, false, Some(state)),
     )
     .await
     .unwrap()

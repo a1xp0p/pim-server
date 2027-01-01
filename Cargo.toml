@@ -1,6 +1,6 @@
 [package]
 name = "pim-server"
-version = "2.0.16"
+version = "2.0.17"
 edition = "2024"
 publish = false
 
@@ -8,10 +8,11 @@ publish = false
 time = "0.3"
 
 [dependencies]
+turn-server-proto = "0.8"
 base64 = "0.21"
 time = {version="0.3",features=["parsing","macros"]}
 axum = "0.8"
-tokio = {version="1", features=["rt-multi-thread","net","macros","sync","time"]}
+tokio = {version="1", features=["rt-multi-thread","net","macros","sync","time","io-util"]}
 serde = {version="1",features=["derive"]}
 serde_json = "1"
 uuid = {version="1",features=["v4","serde"]}

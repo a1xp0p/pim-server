@@ -159,6 +159,31 @@ fn archive(data: &[u8], pass: &str, save: bool) -> io::Result<Vec<u8>> {
     }
 }
 
+// Эфемерный сертификат исключительно для изолированного Chromium-стенда.
+#[cfg(test)]
+pub fn lab_config(port: u16) -> Config {
+    let mut c = Config {
+        port,
+        http: false,
+        admin: false,
+        names: vec!["127.0.0.1".into()],
+        ca: String::new(),
+        signer: String::new(),
+        chain: vec![],
+        key: String::new(),
+    };
+    c.issue().unwrap();
+    let der = B64.decode(&c.chain[0]).unwrap();
+    let (_, cert) = x509_parser::parse_x509_certificate(&der).unwrap();
+    println!(
+        "LAB SPKI {}",
+        B64.encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            cert.public_key().raw
+        ))
+    );
+    c
+}
 impl Config {
     fn issue(&mut self) -> io::Result<()> {
         let now = time::OffsetDateTime::now_utc();
@@ -360,6 +385,12 @@ pub async fn listen(
         .as_ref()
         .filter(|_| !admin)
         .map(|s| crate::calls::start(s, listener.local_addr().ok()));
+    // При остановке API освобождаем слушатели TURN и все дочерние соединения.
+    let _turn = if let Some(state) = monitor.as_ref().filter(|_| !admin) {
+        Some(crate::turn::start(state, listener.local_addr()?, acceptor.clone()).await)
+    } else {
+        None
+    };
     let mut tasks = tokio::task::JoinSet::new();
     let mut check = tokio::time::interval(Duration::from_secs(3600));
     let (end, _) = tokio::sync::watch::channel(false);
@@ -374,6 +405,7 @@ pub async fn listen(
                 {
                     let mut next = c.clone();
                     if next.issue().is_ok() && let Ok(tls) = next.acceptor() {
+                        if let Some(state)=&monitor {state.lock().unwrap().calls.turn.renew(tls.clone());}
                         acceptor = Some(tls);
                         *c = next;
                     }

@@ -185,7 +185,7 @@ impl Server {
     fn overview(&self, address: &str, since: u64) -> Value {
         let t = now();
         let online = self.online_users(t);
-        json!({"version":env!("CARGO_PKG_VERSION"),"buildDate":env!("PIM_DATE"),"address":address,"uptime":t.saturating_sub(since),
+        json!({"version":env!("CARGO_PKG_VERSION"),"buildDate":env!("PIM_DATE"),"address":address,"uptime":t.saturating_sub(since),"turnStatus":self.calls.turn.status(),
             "displayNames":self.display_names(),"users":self.data.users.keys().collect::<Vec<_>>(),"blocked":self.data.users.iter().filter(|(_,a)|a.blocked).map(|(name,_)|name).collect::<Vec<_>>(),"online":online,"messages":self.data.messages.len(),
             "groups":self.data.groups.len(),"events":self.monitor.events,"clients":self.monitor.clients.iter().filter_map(|(token,(id,ip))|{
              let (user,until)=self.sessions.get(token)?;
@@ -197,6 +197,9 @@ impl Server {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Command {
+    Turn {
+        settings: turn::Settings,
+    },
     Revoke {
         id: Uuid,
     },
@@ -281,6 +284,8 @@ pub(super) async fn worker(addr: &str, dir: &str) -> io::Result<()> {
         return send_line(&mut io::stdout(), &json!({"error":startup.problem}));
     };
     if let Some(path) = std::env::var_os("PIM_TLS_STATE") {
+        server.lock().unwrap().calls.turn.settings =
+            turn::Settings::load(std::path::Path::new(&path)).unwrap_or_default();
         server.lock().unwrap().calls.external =
             webrtc::load(std::path::Path::new(&path)).unwrap_or_default();
     }
@@ -492,6 +497,16 @@ impl Controller {
         #[cfg(windows)]
         let mut moved = None;
         let cmd = match cmd {
+            Command::Turn { settings } => {
+                let dir = self.startup.state_dir().ok_or_else(|| failure(DISK))?;
+                settings.save(dir).map_err(|_| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "Проверьте адрес, порты и лимиты TURN и права записи".to_owned(),
+                    )
+                })?;
+                Command::Status
+            }
             Command::Webrtc { address } => {
                 let dir = self.startup.state_dir().ok_or_else(|| failure(DISK))?;
                 let endpoint = webrtc::Endpoint::parse(&address)
@@ -582,6 +597,10 @@ impl Controller {
             return Err((StatusCode::SERVICE_UNAVAILABLE, "Сервер остановлен".into()));
         }
         if let Some(dir) = self.startup.state_dir() {
+            match turn::Settings::load(dir) {
+                Ok(settings) => reply["turn"] = json!(settings),
+                Err(_) => reply["turnError"] = json!("Ошибка чтения turn.json"),
+            }
             match webrtc::load(dir) {
                 Ok(endpoint) => {
                     reply["webrtc"] =

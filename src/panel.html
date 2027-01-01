@@ -181,6 +181,19 @@ label{display:block;margin:16px 0 6px}input{display:block;width:100%;margin-top:
 <small>Пробросьте UDP на порт клиентского API. Если внешний порт совпадает с ним, достаточно IP. Локальный адрес остаётся доступен. Для работы только в локальной сети очистите поле.</small>
 <div class="tlsActions"><button class="primary" type="submit">Сохранить</button><button type="button" id="rtcClear">Очистить поле</button></div>
 <p id="rtcStatus" role="status"></p>
+</form>
+<form class="tlsBody" id="turnForm">
+<h3>Резервная связь TURN</h3>
+<label>Имя сервера или IPv4 для клиентов<input id="turnHost" maxlength="253" placeholder="pim.example.org"></label>
+<div class="fields">
+<label>TCP, 0 — выключен<input id="turnTcp" type="number" min="0" max="65535" required placeholder="3478"></label>
+<label>TLS, 0 — выключен<input id="turnTls" type="number" min="0" max="65535" required placeholder="443"></label>
+<label>Лимит соединений<input id="turnLimit" type="number" min="1" max="512" required></label>
+<label>Кбит/с на соединение<input id="turnRate" type="number" min="64" max="100000" required></label>
+</div>
+<small>Выделите отдельные порты. TLS использует сертификат HTTPS с указанным именем. После сохранения перезапустите слушатель. Если оба порта равны нулю, TURN выключен.</small>
+<div class="tlsActions"><button class="primary" type="submit">Сохранить TURN</button></div>
+<p id="turnResult" role="status"></p><p id="turnStats"></p>
 </form></details></section>
 <section class="security"><details>
 <summary id="sessionTitle"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="15" height="12" rx="2"/><path d="M9 16v4M5 20h8"/><rect x="15" y="10" width="7" height="11" rx="1.5" fill="#e7f5f0"/><path d="M18 18h1"/></svg>Активные сеансы <span id="sessionCount" class="counter">0</span></summary>
@@ -322,7 +335,26 @@ el('rtcForm').onsubmit=async e=>{
  }catch(err){el('rtcStatus').textContent=err.message}
  finally{busy=false;e.target.inert=false}
 };
+// Опрос статистики не перезаписывает несохранённые настройки.
+let turnEdited=false;
+el('turnForm').oninput=()=>{turnEdited=true;el('turnResult').textContent=''};
+el('turnForm').onsubmit=async e=>{
+ e.preventDefault();if(busy)return;
+ const settings={host:el('turnHost').value.trim(),tcp:+el('turnTcp').value,tls:+el('turnTls').value,limit:+el('turnLimit').value,kbps:+el('turnRate').value};
+ busy=true;revision++;e.target.inert=true;
+ try{
+  const result=await request({op:'turn',settings});
+  turnEdited=false;draw(result);el('turnResult').textContent='Сохранено. Перезапустите слушатель PIM для применения.'
+ }catch(err){el('turnResult').textContent=err.message}
+ finally{busy=false;e.target.inert=false}
+};
 function drawSecurity(s){
+ if(!turnEdited&&s.turn){
+  el('turnHost').value=s.turn.host;el('turnTcp').value=s.turn.tcp;el('turnTls').value=s.turn.tls;
+  el('turnLimit').value=s.turn.limit||128;el('turnRate').value=s.turn.kbps||6000
+ }
+ const relay=s.turnStatus;
+ el('turnStats').textContent=s.turnError||(relay?relay.error+(relay.urls.join(' · ')||'TURN не запущен')+' · Активно '+relay.active+' · Всего подключений '+relay.allocated+' · '+(relay.bytes/1048576).toFixed(2)+' МиБ':'Слушатель остановлен');
  if(!rtcEdited)el('rtcAddress').value=s.webrtc||'';
  el('rtcBadge').textContent=s.webrtcError?'Ошибка':s.webrtc||'Локальная сеть';
  el('rtcBadge').className='counter'+(s.webrtcError?' warn':s.webrtc?' ready':'');
@@ -653,7 +685,7 @@ pick.onsubmit=e=>{
   }finally{busy=false;pick.inert=false;el('progress').hidden=true;refresh()}
  })
 };
-for(const editor of [form,config,pick,el('rtcForm'),el('unlock'),el('decision')])editor.onkeydown=e=>{
+for(const editor of [form,config,pick,el('rtcForm'),el('turnForm'),el('unlock'),el('decision')])editor.onkeydown=e=>{
  if(e.key!=='Enter'||e.isComposing)return;
  e.preventDefault();
  if(e.ctrlKey){editor.requestSubmit();return}

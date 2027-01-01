@@ -77,6 +77,7 @@ pub struct Command {
 }
 #[derive(Default)]
 pub struct Calls {
+    pub turn: crate::turn::Service,
     pub external: Option<crate::webrtc::Endpoint>,
     rooms: Map<Uuid, Room>,
     pub(super) tx: Option<std::sync::mpsc::SyncSender<media::Peer>>,
@@ -92,6 +93,7 @@ struct Room {
     ended: Option<&'static str>,
 }
 struct Member {
+    ticket: Option<Arc<crate::turn::Ticket>>,
     key: Uuid,
     slot: usize,
     seen: u64,
@@ -109,6 +111,7 @@ impl Room {
         self.members.insert(
             name,
             Member {
+                ticket: None,
                 key,
                 slot,
                 seen: now(),
@@ -130,6 +133,16 @@ impl Room {
     }
 }
 impl Calls {
+    // Пароли не попадают в общий список комнат, историю и отчёты.
+    pub fn ticket(&self, user: &str) -> Option<Arc<crate::turn::Ticket>> {
+        self.rooms
+            .values()
+            .filter(|r| r.ended.is_none())
+            .flat_map(|r| r.members.values())
+            .filter_map(|m| m.ticket.as_ref())
+            .find(|t| t.matches(user))
+            .cloned()
+    }
     pub fn list(&self, name: &str, key: Uuid) -> Value {
         if self.tx.is_none() {
             return Value::Null;
@@ -299,7 +312,12 @@ impl Server {
             };
             room.add(user.clone(), key)?;
             let id = Uuid::new_v4();
-            let view = room.view(id, &user, key);
+            let mut view = room.view(id, &user, key);
+            let m = room.members.get_mut(&user).unwrap();
+            m.ticket = c
+                .local
+                .map(|local| Arc::new(crate::turn::Ticket::new(local, self.calls.external)));
+            self.calls.turn.attach(&mut view, m.ticket.as_deref());
             self.calls.rooms.insert(id, room);
             return Ok(view);
         }
@@ -333,7 +351,15 @@ impl Server {
             .ok_or(BAD)?;
         m.seen = now();
         match c.action.as_str() {
-            "join" => {}
+            "join" => {
+                m.ticket = c
+                    .local
+                    .map(|local| Arc::new(crate::turn::Ticket::new(local, self.calls.external)));
+                let ticket = m.ticket.clone();
+                let mut view = r.view(id, &user, key);
+                self.calls.turn.attach(&mut view, ticket.as_deref());
+                return Ok(view);
+            }
             "poll" => {
                 // В младших битах хранится качество приёма, выше — тип публикации.
                 let flags = if c.screen == Some(true) {

@@ -32,6 +32,7 @@ mod service;
 mod setup;
 mod tasks;
 mod tls;
+mod turn;
 #[cfg(windows)]
 mod updates;
 mod webrtc;
@@ -659,6 +660,7 @@ async fn serve(listener: tokio::net::TcpListener, server: Shared) -> io::Result<
         None
     });
     let secure = tls::startup(state)?;
+    server.lock().unwrap().calls.turn.settings = turn::Settings::load(state).unwrap_or_default();
     tls::listen(
         listener,
         client_api(server.clone()),
