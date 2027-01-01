@@ -126,6 +126,7 @@ const DISK: Error = (
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Request {
     Assistant { command: assistant::Command },
+    CallLog { events: Vec<(u32, calls::Diagnostic, u32)> },
     Call {
         command: calls::Command,
     },
@@ -418,6 +419,21 @@ impl Server {
         let d = &self.data;
         let actor = d.users[&user].id;
         match req {
+            Request::CallLog { events } => {
+                // Отчёт виден только администратору в ограниченном журнале текущего процесса.
+                if events.is_empty() || events.len() > 64 {
+                    return Err(BAD);
+                }
+                let mut summary = String::from("Звонок Android");
+                for (ms, event, count) in events {
+                    summary.push_str(&format!(" · {ms}мс {event:?}"));
+                    if count > 0 || matches!(event, calls::Diagnostic::StunSent | calls::Diagnostic::StunReceived | calls::Diagnostic::AudioReceived | calls::Diagnostic::AudioSent | calls::Diagnostic::VideoReceived | calls::Diagnostic::VideoSent) {
+                        summary.push_str(&format!("={count}"));
+                    }
+                }
+                self.monitor.event(&summary, &user);
+                return Ok(json!({"received":true}));
+            }
             Request::Call { command } => return self.call_control(key, user, command),
             Request::Task { id, edit } => return self.task(&user, actor, id, edit),
             Request::Upload { id, bytes } => return self.upload(actor, id, bytes),

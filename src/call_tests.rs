@@ -1,4 +1,26 @@
 use super::*;
+#[test]
+fn android_call_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Server::open(dir.path().into()).unwrap();
+    s.account("alice".into(), "test".into()).unwrap();
+    let token = Uuid::new_v4();
+    s.sessions.insert(token, ("alice".into(), now() + 100));
+    let report = |events: Value| {
+        serde_json::from_value(json!({"op":"calllog","events":events}))
+    };
+    let valid = || report(json!([[0,"Audio",0],[345,"StunSent",3]])).unwrap();
+    assert_eq!(s.handle(None, valid()), Err(AUTH));
+    assert!(report(json!([[0,"secret",1]])).is_err());
+    let large = report(json!(vec![(0,"Audio",0);65])).unwrap();
+    assert_eq!(s.handle(Some(token), large), Err(BAD));
+    assert_eq!(s.tracked(Some(token), valid()).unwrap()["received"], true);
+    let entry = &s.monitor.events[0];
+    assert_eq!(entry["user"], "alice");
+    assert!(entry["kind"].as_str().unwrap().contains("345мс StunSent=3"));
+    assert!(s.data.messages.is_empty());
+}
+
 // Проверка авторизации без внешнего сервера и без доступа к рабочему каталогу.
 #[test]
 fn permissions_and_history() {

@@ -37,6 +37,7 @@ impl Server {
                 .map(|(name, _)| name.clone())
                 .unwrap_or_default(),
         };
+        let is_call = matches!(req, Request::Call { .. } | Request::CallLog { .. });
         let kind = match &req {
             Request::Task { edit: Some(_), .. } => "Изменение задачи",
             Request::Task { .. } | Request::Upload { .. } | Request::Download { .. } => "",
@@ -48,7 +49,7 @@ impl Server {
             Request::Member { .. } | Request::Invite { .. } | Request::Decide { .. } => {
                 "Участники чата"
             }
-            Request::Call { .. } | Request::History { .. } => "",
+            Request::Call { .. } | Request::CallLog { .. } | Request::History { .. } => "",
             Request::Group { .. } => "Создание группы",
             Request::Send { .. } => "Отправка сообщения",
             Request::Read { .. } | Request::Sync { .. } | Request::ChatFile { .. } => "",
@@ -71,7 +72,9 @@ impl Server {
                 &format!(
                     "Ошибка {} · {}",
                     code.as_u16(),
-                    if kind.is_empty() {
+                    if is_call {
+                        "Звонок"
+                    } else if kind.is_empty() {
                         "Синхронизация"
                     } else {
                         kind
