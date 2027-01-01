@@ -451,6 +451,7 @@ checkButton.onclick=async()=>{
  try{
   const result=await request({op:'checkupdate'});
   if(!result.version){updateInfo('Версия '+result.current+'. Новых стабильных выпусков нет.');return}
+  if(result.taskError){updateInfo('Доступна версия '+result.version+'. '+result.taskError,true);return}
   availableVersion=result.version;installButton.disabled=false;
   updateInfo('Доступна версия '+availableVersion+'. '+(result.installed?
    'Перед установкой сохраните резервную копию. Сервер перезапустится, подключения прервутся.':

@@ -553,6 +553,19 @@ mod tests {
         assert_eq!(response.status(), 200);
         let v: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
         assert!(v["token"].is_string());
+        // Один код даёт право на один снимок, но не открывает историю.
+        let id = uuid::Uuid::new_v4();
+        let pair = json!({"op":"itpair","token":v["token"],"id":id});
+        let resp = post(pair.to_string()).await.unwrap();
+        let permit: Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        let push = json!({"op":"itpush","code":permit["code"],"report":{"schema":1,"host":"demo","facts":{"OS":[]}}});
+        assert_eq!(post(push.to_string()).await.unwrap().status(), 200);
+        assert_eq!(post(push.to_string()).await.unwrap().status(), 401);
+        let history = json!({"op":"ithistory","id":id,"token":v["token"]});
+        let resp = post(history.to_string()).await.unwrap();
+        let rows: Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(rows[0]["report"]["host"], "demo");
+
         let sync = json!({"op":"sync","token":v["token"],"after":0});
         assert_eq!(post(sync.to_string()).await.unwrap().status(), 200);
         for _ in 0..8 {

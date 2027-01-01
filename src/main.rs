@@ -22,6 +22,8 @@ mod calls;
 mod chat_files;
 mod config;
 mod media;
+mod inventory;
+mod assistant;
 mod membership;
 mod panel;
 #[cfg(windows)]
@@ -99,6 +101,7 @@ struct Server {
     tasks: Map<Uuid, tasks::Record>,
     file: PathBuf,
     data: Data,
+    permits: Map<Uuid, inventory::Permit>,
     sessions: Map<Uuid, (String, u64)>,
     monitor: panel::Monitor,
     _lock: File,
@@ -122,9 +125,13 @@ const DISK: Error = (
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Request {
+    Assistant { command: assistant::Command },
     Call {
         command: calls::Command,
     },
+    ItPair { id: Uuid },
+    ItHistory { id: Uuid },
+    ItPush { code: Uuid, report: Value },
     Login {
         user: String,
         password: String,
@@ -216,6 +223,7 @@ impl Server {
             tasks: tasks::load(&dir)?,
             file,
             data,
+            permits: Map::new(),
             sessions: Map::new(),
             monitor: panel::Monitor::default(),
             _lock: lock,
@@ -398,6 +406,9 @@ impl Server {
             self.sessions.insert(id, (user, t + 86400));
             return Ok(json!({"token":id}));
         }
+        if let Request::ItPush { code, report } = req {
+            return self.receive(code, &report);
+        }
         let key = token.ok_or(AUTH)?;
         let (user, _) = self.sessions.get(&key).ok_or(AUTH)?.clone();
         // Не показываем приглашение даже при синхронизации сразу после исключения из чата.
@@ -411,7 +422,10 @@ impl Server {
             Request::Task { id, edit } => return self.task(&user, actor, id, edit),
             Request::Upload { id, bytes } => return self.upload(actor, id, bytes),
             Request::Download { id, file } => return self.download(actor, id, file),
-            Request::Login { .. } => unreachable!(),
+            Request::Assistant { command } => return self.assistant(actor, command),
+            Request::ItPair { id } => return self.issue(key, id),
+            Request::ItHistory { id } => return self.snapshots(actor, id),
+            Request::Login { .. } | Request::ItPush { .. } => unreachable!(),
             Request::Logout => {
                 self.sessions.remove(&key);
             }

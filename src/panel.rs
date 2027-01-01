@@ -41,6 +41,9 @@ impl Server {
             Request::Task { edit: Some(_), .. } => "Изменение задачи",
             Request::Task { .. } | Request::Upload { .. } | Request::Download { .. } => "",
             Request::Login { .. } => "Вход",
+            Request::ItPair { .. } => "Код ИТ-агента",
+            Request::Assistant { .. } | Request::ItHistory { .. } => "",
+            Request::ItPush { .. } => "Снимок ИТ-агента",
             Request::Logout => "Выход",
             Request::Member { .. } | Request::Invite { .. } | Request::Decide { .. } => {
                 "Участники чата"
@@ -663,7 +666,7 @@ async fn admin(
                 }
                 updates::schedule(c.startup.state_dir().ok_or_else(conflict)?, &data)
                     .map(Json)
-                    .map_err(failed)
+                    .map_err(|msg| (StatusCode::BAD_GATEWAY, msg))
             })
             .await
             .map_err(|_| failure(DISK))?;

@@ -185,6 +185,7 @@ end;
 procedure CurStepChanged(Step: TSetupStep);
 var
   Scheduler, Folder, Definition, Action, Registered, NoPassword: Variant;
+  Problem: String;
   Access: String;
 begin
   if Step <> ssPostInstall then exit;
@@ -194,7 +195,8 @@ begin
     Folder := Scheduler.GetFolder('\');
     Definition := Scheduler.NewTask(0);
     Definition.RegistrationInfo.Description := 'Установка подписанного обновления по запросу панели PIM Server';
-    Definition.Principal.UserId := 'SYSTEM';
+    // SID не зависит от языка Windows. Для служебной учётной записи пароль пуст.
+    Definition.Principal.UserId := 'S-1-5-18';
     Definition.Principal.LogonType := 5;
     Definition.Settings.AllowDemandStart := True;
     Definition.Settings.DisallowStartIfOnBatteries := False;
@@ -206,11 +208,22 @@ begin
     Action.WorkingDirectory := ExpandConstant('{commoncf64}\PIM Server Update');
     Action.Arguments := 'apply-update "' + ExpandConstant('{app}\state') + '"';
     Access := 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;S-1-5-80-3573851019-1529170799-3366933107-3039299163-1257037879)';
-    Registered := Folder.RegisterTaskDefinition(UpdateJob, Definition, 6, 'SYSTEM', NoPassword, 5, Access);
+    // Оставляем Variant пустым (VT_EMPTY). VT_NULL Планировщик может отклонить.
+    Registered := Folder.RegisterTaskDefinition(UpdateJob, Definition, 6, 'S-1-5-18', NoPassword, 5, Access);
+    // Заново читаем сохранённое задание, не запуская обновление.
+    Registered := Folder.GetTask(UpdateJob);
+    if not Registered.Enabled then RaiseException('Задание отключено.');
+    if CompareText(Registered.Definition.Actions.Item(1).Path, Action.Path) <> 0 then
+      RaiseException('Не совпадает путь помощника обновления.');
+    Access := Registered.GetSecurityDescriptor(4);
+    if Pos('S-1-5-80-3573851019-1529170799-3366933107-3039299163-1257037879', Access) = 0 then
+      RaiseException('Отсутствуют права службы PIMServer.');
     Log('Зарегистрировано задание ' + Registered.Name);
   except
-    Notice := Notice + #13#10 + 'Не удалось включить обновление через панель. Проверьте Планировщик заданий Windows.';
-    Log(GetExceptionMessage);
+    Problem := 'Служба установлена, но обновление через панель недоступно. Задание PIM Server Update: ' + GetExceptionMessage;
+    Notice := Notice + #13#10 + Problem;
+    Log(Problem);
+    if not WizardSilent then MsgBox(Problem, mbError, MB_OK);
   end;
 end;
 

@@ -1,6 +1,6 @@
 [package]
 name = "pim-server"
-version = "2.0.3"
+version = "2.0.14"
 edition = "2024"
 publish = false
 
@@ -20,6 +20,7 @@ rpassword = "7"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_System_Com","Win32_System_Ole","Win32_System_TaskScheduler","Win32_System_Variant"] }
 reqwest = {version="0.13", default-features=false, features=["native-tls"]}
 windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography","Win32_UI_Shell","Win32_Foundation","Win32_UI_WindowsAndMessaging","Win32_System_Services","Win32_Storage_FileSystem","Win32_System_SystemInformation"] }
 [dependencies.hyper]

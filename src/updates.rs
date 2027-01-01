@@ -157,9 +157,82 @@ async fn latest(c: &reqwest::Client) -> Result<Option<Update>> {
 }
 pub(super) async fn check() -> Result<Value> {
     let update = latest(&client()?).await?;
+    let installed = service::registered();
+    // Проверяем с правами самой службы, не запуская установщик и не скачивая пакет.
+    let task_error = if installed && update.is_some() {
+        tokio::task::spawn_blocking(|| update_task(false))
+            .await
+            .map_err(|_| TASK)?
+            .err()
+    } else {
+        None
+    };
     Ok(
-        json!({"current":CURRENT,"version":update.as_ref().map(|u|&u.version),"installed":service::registered()}),
+        json!({"current":CURRENT,"version":update.as_ref().map(|u|&u.version),"installed":installed,"taskError":task_error}),
     )
+}
+
+// Сохраняем код Планировщика, не выдавая клиенту пути или параметры задания.
+fn task_error(code: u32) -> String {
+    let reason = match code {
+        0x80070002 | 0x80070003 => {
+            "Не найдено задание PIM Server Update или его файл. Повторите установку через мастер на сервере."
+        }
+        0x80070005 => {
+            "Службе PIMServer отказано в доступе к заданию PIM Server Update. Проверьте права чтения и запуска."
+        }
+        0x80041326 => {
+            "Задание PIM Server Update отключено. Включите его в Планировщике заданий Windows."
+        }
+        0x80041315 | 0x80041322 | 0x800706ba | 0x80070422 => {
+            "Планировщик заданий Windows недоступен. Проверьте службу Schedule."
+        }
+        _ => TASK,
+    };
+    format!("{reason} (0x{code:08X})")
+}
+
+// COM возвращает точную ошибку Windows. Имя фиксировано, аргументы из панели не принимаем.
+fn update_task(start: bool) -> std::result::Result<(), String> {
+    use windows::Win32::System::{Com::*, TaskScheduler::*, Variant::VARIANT};
+    use windows::core::BSTR;
+    let explain = |e: windows::core::Error| task_error(e.code().0 as u32);
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            // Инициализация и освобождение на одном потоке без await.
+            unsafe { CoUninitialize() };
+        }
+    }
+    // Ссылки COM уничтожаются до Apartment. Пустые VARIANT означают локальную службу.
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED)
+            .ok()
+            .map_err(explain)?;
+        let _apartment = Apartment;
+        let scheduler: ITaskService =
+            CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER).map_err(explain)?;
+        let empty = VARIANT::default();
+        scheduler
+            .Connect(&empty, &empty, &empty, &empty)
+            .map_err(explain)?;
+        let folder = scheduler.GetFolder(&BSTR::from(r"\")).map_err(explain)?;
+        let task = folder
+            .GetTask(&BSTR::from("PIM Server Update"))
+            .map_err(explain)?;
+        match task.State().map_err(explain)? {
+            TASK_STATE_DISABLED => return Err(task_error(0x80041326)),
+            TASK_STATE_RUNNING | TASK_STATE_QUEUED => {
+                return Err("Задание обновления уже выполняется.".into());
+            }
+            TASK_STATE_READY => (),
+            _ => return Err(task_error(0x8004130a)),
+        }
+        if start {
+            task.Run(&empty).map_err(explain)?;
+        }
+    }
+    Ok(())
 }
 
 fn sha(data: &[u8]) -> String {
@@ -212,19 +285,19 @@ pub(super) fn installing() -> bool {
         .lock()
         .is_ok_and(|t| t.is_some_and(|when| when.elapsed() < Duration::from_secs(180)))
 }
-pub(super) fn schedule(root: &Path, bytes: &[u8]) -> Result<Value> {
+pub(super) fn schedule(root: &Path, bytes: &[u8]) -> std::result::Result<Value, String> {
     let mut started = STARTED.lock().map_err(|_| TASK)?;
     if started.is_some_and(|when| when.elapsed() < Duration::from_secs(180)) {
-        return Err("Установка уже выполняется.");
+        return Err("Установка уже выполняется.".into());
     }
     let mut file = tempfile::NamedTempFile::new_in(root).map_err(|_| WRITE)?;
     file.write_all(bytes).map_err(|_| WRITE)?;
     file.as_file().sync_all().map_err(|_| WRITE)?;
     let path = root.join(FILE);
     file.persist(&path).map_err(|_| WRITE)?;
-    if setup::tool("schtasks.exe", &["/Run", "/TN", r"\PIM Server Update"]).is_err() {
+    if let Err(message) = update_task(true) {
         let _ = fs::remove_file(path);
-        return Err(TASK);
+        return Err(message);
     }
     *started = Some(Instant::now());
     Ok(json!({"started":true}))
@@ -289,6 +362,23 @@ fn run_installer(data: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
     use ring::signature::KeyPair;
+
+    #[test]
+    fn scheduler_errors_distinguish_missing_task_from_denied_access() {
+        assert!(task_error(0x80070002).contains("Не найдено"));
+        assert!(task_error(0x80070005).contains("отказано"));
+        assert!(task_error(0x80041326).contains("отключено"));
+        assert!(task_error(0x80041315).contains("Schedule"));
+        assert!(task_error(0x80004005).contains("0x80004005"));
+    }
+
+    #[test]
+    #[ignore = "На машине проверки должно отсутствовать задание PIM Server Update"]
+    fn missing_update_task_on_clean_windows() {
+        // Только чтение, запуск даже существующего задания исключён.
+        let error = update_task(false).unwrap_err();
+        assert!(error.contains("Не найдено"), "{error}");
+    }
 
     fn release() -> Release {
         let name = "pim-server-1.1.11-windows-x64-setup.exe";

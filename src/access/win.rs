@@ -84,8 +84,10 @@ pub(crate) fn inventory(root: &Path) -> Result<Vec<(PathBuf, bool)>, Error> {
             let depth = rel.components().count();
             let uuid = |s: &str| Uuid::parse_str(s).is_ok_and(|id| id.to_string() == s);
             let valid = match (depth, m.is_dir()) {
-                (1, true) => matches!(name.as_str(), "tasks" | "attachments" | "chat-files"),
+                (1, true) => matches!(name.as_str(), "tasks" | "attachments" | "chat-files" | "inventory"),
                 (1, false) => matches!(name.as_str(), "store.json" | "server.lock"),
+                (2, true) if rel.starts_with("inventory") => uuid(&name),
+                (3, false) if rel.starts_with("inventory") => name.strip_suffix(".json").is_some_and(uuid),
                 (2, false) if rel.starts_with("tasks") => {
                     name.strip_suffix(".json").is_some_and(uuid)
                 }
@@ -324,6 +326,9 @@ mod tests {
         let tasks = db.join("tasks");
         fs::create_dir(&tasks).unwrap();
         fs::write(tasks.join(format!("{}.json", Uuid::new_v4())), b"{}").unwrap();
+        let reports = db.join("inventory").join(Uuid::new_v4().to_string());
+        fs::create_dir_all(&reports).unwrap();
+        fs::write(reports.join(format!("{}.json", Uuid::new_v4())), b"[]").unwrap();
         inspect(&db, false).unwrap();
         assert_eq!(fs::read(&store).unwrap(), b"{}");
         fs::write(db.join("other.txt"), b"other").unwrap();
