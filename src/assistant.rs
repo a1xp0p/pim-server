@@ -7,6 +7,9 @@ pub(super) enum Command {
     List {
         known: Option<String>,
     },
+    New {
+        last: Uuid,
+    },
     Send {
         id: Uuid,
         prompt: String,
@@ -32,6 +35,8 @@ struct Turn {
     ticket: Option<Uuid>,
     answer: Option<String>,
     failed: bool,
+    #[serde(default)]
+    ended: bool,
 }
 
 impl Server {
@@ -62,17 +67,29 @@ impl Server {
             dirty = true;
         }
         let mut reply = json!({});
+        // Граница сохраняется вместе с ответом. Старые запросы остаются для
+        // распознавания повторов, но больше не попадают в контекст модели.
+        let start = rows.iter().rposition(|r| r.ended).map_or(0, |i| i + 1);
         match cmd {
+            Command::New { last } => {
+                let r = rows.last_mut().ok_or(BAD)?;
+                if r.id != last || r.answer.is_none() {
+                    return Err(BAD);
+                }
+                r.ended = true;
+                dirty = true;
+                reply = json!({"started":true});
+            }
             Command::List { known } => {
                 // История дополняется только с конца. Не передаём весь диалог каждые четыре секунды.
-                let version = rows
+                let version = rows[start..]
                     .last()
                     .map(|r| format!("{}-{}-{}", r.id, r.ticket.is_some(), r.answer.is_some()))
                     .unwrap_or_default();
                 if !dirty && known.as_ref() == Some(&version) {
                     return Ok(json!({"unchanged":true}));
                 }
-                reply = json!({"version":version,"rows":rows.iter().map(|r|json!({"id":r.id,"prompt":r.prompt,"at":r.at,"running":r.ticket.is_some(),"answer":r.answer,"failed":r.failed})).collect::<Vec<_>>()});
+                reply = json!({"version":version,"rows":rows[start..].iter().map(|r|json!({"id":r.id,"prompt":r.prompt,"at":r.at,"running":r.ticket.is_some(),"answer":r.answer,"failed":r.failed})).collect::<Vec<_>>()});
             }
             Command::Send { id, prompt } => {
                 if prompt.trim().is_empty() || prompt.len() > 16384 {
@@ -97,6 +114,7 @@ impl Server {
                         ticket: None,
                         answer: None,
                         failed: false,
+                        ended: false,
                     });
                     dirty = true;
                 }
@@ -120,7 +138,13 @@ impl Server {
                     reply = json!({"id":r.id,"prompt":r.prompt});
                     let mut history = vec![];
                     let mut budget = 32000;
-                    for prev in rows.iter().rev().skip(1).filter(|r| !r.failed).take(8) {
+                    for prev in rows[start..]
+                        .iter()
+                        .rev()
+                        .skip(1)
+                        .filter(|r| !r.failed)
+                        .take(8)
+                    {
                         let Some(answer) = &prev.answer else { continue };
                         let size = prev.prompt.len() + answer.len();
                         if size > budget {
@@ -265,6 +289,35 @@ fn private_dialog() {
         )
         .unwrap()["history"][0]["answer"],
         "Ответ"
+    );
+    assert!(s.assistant(owner, New { last: other }).is_err());
+    s.assistant(
+        owner,
+        Finish {
+            id: other,
+            ticket: other,
+            answer: "2".into(),
+            failed: false,
+        },
+    )
+    .unwrap();
+    assert!(s.assistant(owner, New { last: id }).is_err());
+    s.assistant(owner, New { last: other }).unwrap();
+    assert_eq!(
+        s.assistant(owner, List { known: None }).unwrap()["rows"],
+        json!([])
+    );
+    s.assistant(
+        owner,
+        Send {
+            id: Uuid::new_v4(),
+            prompt: "Новый".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        s.assistant(owner, Take { owner, ticket }).unwrap()["history"],
+        json!([])
     );
 }
 
